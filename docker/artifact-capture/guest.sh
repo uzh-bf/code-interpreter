@@ -17,13 +17,9 @@ if [ "$$" -eq 1 ]; then
         dd if=/dev/vdb bs=64K iflag=skip_bytes,count_bytes skip=6 count="$size" status=none > /tmp/source
         chmod 0444 /tmp/source
         echo "CAPTURE-INPUT $(cut -d' ' -f1 /proc/uptime)"
-        (
-            sleep 8
-            echo "CAPTURE-ENTROPY $(cat /proc/sys/kernel/random/entropy_avail)"
-            echo "CAPTURE-MEMORY $(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)"
-            echo "CAPTURE-BROWSERS $(pgrep -c -f '^/usr/lib/chromium/chromium-headless-shell' || true)"
-        ) &
-        observer=$!
+        # V8 on x86 reserves a sparse code range larger than the guest's commit
+        # allowance. Physical memory is still bounded by the VM's 512 MiB.
+        echo 1 > /proc/sys/vm/overcommit_memory
         if setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs \
             /usr/bin/env -i HOME=/tmp PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/local/bin/artifact-capture >/dev/null 2>&1; then
@@ -35,7 +31,6 @@ if [ "$$" -eq 1 ]; then
                 printf '\n'
             fi
         fi
-        kill "$observer" 2>/dev/null || true
     fi
     echo "CAPTURE-EXIT $(cut -d' ' -f1 /proc/uptime)"
     # QEMU exits on reset (-no-reboot), independent of guest ACPI poweroff support.

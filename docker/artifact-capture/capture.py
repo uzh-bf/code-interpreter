@@ -96,15 +96,6 @@ def main():
                     file=sys.stderr,
                 )
             if proc.wait() != 0:
-                for name, value in re.findall(
-                    rb"^CAPTURE-(ENTROPY|MEMORY|BROWSERS) ([0-9]{1,8})\r?$",
-                    output,
-                    re.MULTILINE,
-                )[:3]:
-                    print(
-                        f"Guest {name.decode().lower()}: {value.decode()}",
-                        file=sys.stderr,
-                    )
                 raise RuntimeError("guest failed or exceeded time limit")
         frames = [
             line[13:]
