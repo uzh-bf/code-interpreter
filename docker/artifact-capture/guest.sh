@@ -55,6 +55,6 @@ umask 077
 } > /tmp/frame.html
 /usr/bin/chromium-headless-shell --no-sandbox --disable-gpu --disable-dev-shm-usage \
     --disable-software-rasterizer --no-first-run --disable-background-networking --hide-scrollbars --user-data-dir=/tmp/profile \
-    --window-size=840,720 --timeout=4000 --virtual-time-budget=1500 \
+    --window-size=840,720 --virtual-time-budget=1500 \
     --screenshot=/tmp/capture.png file:///tmp/frame.html
 /usr/bin/cwebp -quiet -resize 640 0 -q 78 /tmp/capture.png -o /tmp/capture.webp

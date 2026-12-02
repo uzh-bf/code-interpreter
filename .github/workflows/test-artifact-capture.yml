@@ -21,3 +21,18 @@ jobs:
         run: |
           test -c /dev/kvm
           docker/artifact-capture/test.sh artifact-capture:test
+      - name: Diagnose cold start with the synthetic pixel fixture
+        if: failure()
+        run: |
+          # Diagnostic image only. The acceptance job's 20-second failure remains blocking.
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          p = Path('docker/artifact-capture/capture.py')
+          s = p.read_text().replace('else 20', 'else 90')
+          s = s.replace('            stages =', '            print(output.split(b"CAPTURE-WEBP ")[0][:12000].decode(errors="replace"), file=sys.stderr)\n            stages =')
+          p.write_text(s)
+          p = Path('docker/artifact-capture/guest.sh')
+          p.write_text(p.read_text().replace('>/dev/null 2>&1; then', '; then').replace('set -eu', 'set -eux'))
+          PYTHON
+          docker build -f docker/artifact-capture/Dockerfile -t artifact-capture:synthetic-trace .
+          docker/artifact-capture/test.sh artifact-capture:synthetic-trace
