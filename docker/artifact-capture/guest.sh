@@ -10,7 +10,7 @@ if [ "$$" -eq 1 ]; then
     if [ "$(ls /sys/class/net)" = lo ] && [ ! -e /dev/vsock ] && [ -b /dev/vdb ] &&
         [ "$(cat /sys/block/vda/ro)" = 1 ] && [ "$(cat /sys/block/vdb/ro)" = 1 ] &&
         ! grep -zq '^CAPTURE_TEST_CANARY=' /proc/1/environ; then
-        echo CAPTURE-GUEST-READY
+        echo "CAPTURE-READY $(cut -d' ' -f1 /proc/uptime)"
         size=$(head -c 6 /dev/vdb)
         case "$size" in *[!0-9]*|'') exit 1 ;; esac
         [ "$size" -gt 0 ] && [ "$size" -le 100000 ]
@@ -19,6 +19,7 @@ if [ "$$" -eq 1 ]; then
         if setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs \
             /usr/bin/env -i HOME=/tmp PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/local/bin/artifact-capture >/dev/null 2>&1; then
+            echo "CAPTURE-RENDERED $(cut -d' ' -f1 /proc/uptime)"
             size=$(wc -c < /tmp/capture.webp)
             if [ "$size" -gt 0 ] && [ "$size" -le 1048576 ]; then
                 printf '\nCAPTURE-WEBP '
@@ -27,7 +28,9 @@ if [ "$$" -eq 1 ]; then
             fi
         fi
     fi
-    exec /bin/busybox poweroff -f
+    echo "CAPTURE-EXIT $(cut -d' ' -f1 /proc/uptime)"
+    # QEMU exits on reset (-no-reboot), independent of guest ACPI poweroff support.
+    exec /bin/busybox reboot -f
 fi
 
 # The renderer is invoked with a clean environment and no service credentials.

@@ -6,6 +6,7 @@ import base64
 import io
 import os
 import platform
+import re
 import subprocess
 import sys
 import tempfile
@@ -67,7 +68,7 @@ def main():
             "-initrd",
             "/opt/capture/capture-initrd",
             "-append",
-            f"console={console} root=/dev/vda ro rootfstype=ext4 init=/usr/local/bin/artifact-capture panic=1 noresume quiet",
+            f"console={console},115200 root=/dev/vda ro rootfstype=ext4 init=/usr/local/bin/artifact-capture panic=1 noresume quiet",
             "-drive",
             "file=/opt/capture/rootfs.img,cache=none,format=raw,if=virtio,readonly=on",
             "-drive",
@@ -84,15 +85,18 @@ def main():
             if len(output) > 1500000:
                 proc.stdout.close()
                 raise ValueError("guest output exceeded limit")
+            stages = re.findall(
+                rb"^CAPTURE-(READY|RENDERED|EXIT) ([0-9]{1,3}[.][0-9]{2})\r?$",
+                output,
+                re.M,
+            )
+            for stage, uptime in stages[:3]:
+                print(
+                    f"Guest {stage.decode().lower()} at {uptime.decode()}s",
+                    file=sys.stderr,
+                )
             if proc.wait() != 0:
-                stage = (
-                    "renderer"
-                    if b"CAPTURE-GUEST-READY" in output.splitlines()
-                    else "boot or isolation checks"
-                )
-                raise RuntimeError(
-                    f"guest failed or exceeded time limit during {stage}"
-                )
+                raise RuntimeError("guest failed or exceeded time limit")
         frames = [
             line[13:]
             for line in output.splitlines()
