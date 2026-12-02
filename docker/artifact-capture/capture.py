@@ -86,16 +86,25 @@ def main():
                 proc.stdout.close()
                 raise ValueError("guest output exceeded limit")
             stages = re.findall(
-                rb"^CAPTURE-(READY|RENDERED|EXIT) ([0-9]{1,3}[.][0-9]{2})\r?$",
+                rb"^CAPTURE-(READY|INPUT|RENDERED|EXIT) ([0-9]{1,3}[.][0-9]{2})\r?$",
                 output,
-                re.M,
+                re.MULTILINE,
             )
-            for stage, uptime in stages[:3]:
+            for stage, uptime in stages[:4]:
                 print(
                     f"Guest {stage.decode().lower()} at {uptime.decode()}s",
                     file=sys.stderr,
                 )
             if proc.wait() != 0:
+                for name, value in re.findall(
+                    rb"^CAPTURE-(ENTROPY|MEMORY|BROWSERS) ([0-9]{1,8})\r?$",
+                    output,
+                    re.MULTILINE,
+                )[:3]:
+                    print(
+                        f"Guest {name.decode().lower()}: {value.decode()}",
+                        file=sys.stderr,
+                    )
                 raise RuntimeError("guest failed or exceeded time limit")
         frames = [
             line[13:]

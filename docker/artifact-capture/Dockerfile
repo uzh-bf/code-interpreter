@@ -16,7 +16,7 @@ ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends \
     initramfs-tools busybox "linux-image-cloud-${TARGETARCH}" && \
     kernel_version="$(ls /lib/modules)" && \
-    printf '%s\n' virtio_pci virtio_blk ext4 >> /etc/initramfs-tools/modules && \
+    printf '%s\n' virtio_pci virtio_blk virtio_rng ext4 >> /etc/initramfs-tools/modules && \
     mkinitramfs -o /capture-initrd "$kernel_version" && cp "/boot/vmlinuz-$kernel_version" /capture-kernel
 
 FROM base
