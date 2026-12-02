@@ -85,7 +85,14 @@ def main():
                 proc.stdout.close()
                 raise ValueError("guest output exceeded limit")
             if proc.wait() != 0:
-                raise RuntimeError("guest failed or exceeded time limit")
+                stage = (
+                    "renderer"
+                    if b"CAPTURE-GUEST-READY" in output.splitlines()
+                    else "boot or isolation checks"
+                )
+                raise RuntimeError(
+                    f"guest failed or exceeded time limit during {stage}"
+                )
         frames = [
             line[13:]
             for line in output.splitlines()

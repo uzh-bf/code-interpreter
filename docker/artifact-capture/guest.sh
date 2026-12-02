@@ -7,7 +7,10 @@ if [ "$$" -eq 1 ]; then
     mount -t tmpfs -o size=96M,nosuid,nodev,mode=1777 tmpfs /tmp
     mkdir -p /dev/shm
     mount -t tmpfs -o size=32M,nosuid,nodev,mode=1777 tmpfs /dev/shm
-    if [ "$(ls /sys/class/net)" = lo ] && [ ! -e /dev/vsock ] && [ -b /dev/vdb ]; then
+    if [ "$(ls /sys/class/net)" = lo ] && [ ! -e /dev/vsock ] && [ -b /dev/vdb ] &&
+        [ "$(cat /sys/block/vda/ro)" = 1 ] && [ "$(cat /sys/block/vdb/ro)" = 1 ] &&
+        ! grep -zq '^CAPTURE_TEST_CANARY=' /proc/1/environ; then
+        echo CAPTURE-GUEST-READY
         size=$(head -c 6 /dev/vdb)
         case "$size" in *[!0-9]*|'') exit 1 ;; esac
         [ "$size" -gt 0 ] && [ "$size" -le 100000 ]
@@ -38,8 +41,8 @@ umask 077
     base64 -w0 /tmp/source
     printf '%s' '"></iframe>'
 } > /tmp/frame.html
-/usr/bin/chromium --headless --no-sandbox --disable-gpu --disable-dev-shm-usage \
-    --disable-background-networking --hide-scrollbars --user-data-dir=/tmp/profile \
+/usr/bin/chromium-headless-shell --no-sandbox --disable-gpu --disable-dev-shm-usage \
+    --disable-software-rasterizer --no-first-run --disable-background-networking --hide-scrollbars --user-data-dir=/tmp/profile \
     --window-size=840,720 --virtual-time-budget=1500 \
     --screenshot=/tmp/capture.png file:///tmp/frame.html
 /usr/bin/cwebp -quiet -resize 640 0 -q 78 /tmp/capture.png -o /tmp/capture.webp
