@@ -1093,3 +1093,7 @@ from both parents. The incoming worker publication workflow
 (`.github/workflows/code-package.yml`) keeps its upstream-only repository
 guard. The file server retains missing-bucket readiness and store pairing.
 Its monitor records only the bounded pairing outcome and component.
+
+## Upstream v1.11.1
+
+Adopt upstream commit `4f35385` for large Linux sandbox launch arguments and linked worktree removal. All seven affected worker-package files match the tagged release. This update requires no fork-specific conflict resolution.
