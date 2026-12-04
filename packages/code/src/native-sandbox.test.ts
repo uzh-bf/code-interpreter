@@ -35,6 +35,11 @@ import { restoreScratchTraversal } from './native-scratch.js';
 import { browserSetupAttemptPath, browserSetupProtectedPaths } from './browser-setup.js';
 import { WorkspaceToolError } from './workspace.js';
 import { isWorkspaceToolResult } from './protocol.js';
+import {
+  GITHUB_ALLOWED_DOMAINS,
+  gitHubCommandCredentialEnvironment,
+  gitHubMaskedCredentialVariables,
+} from './github.js';
 
 const request = {
   protocolVersion: 1 as const,
@@ -44,6 +49,33 @@ const request = {
   timeoutMs: 1_000,
   maxOutputBytes: 64,
 };
+
+test('Linux dispatch runs an oversized SRT launcher with its working directory and Unicode intact', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'byom-launch-args-')));
+  const identity = await stat(root, { bigint: true });
+  const { manager } = fakeManager();
+  const script = '#'.padEnd(16_383, 'x') + '🚀'.repeat(34_000) +
+    '\nset -eu\ntest "$#" -eq 0\ntest "$0" = /bin/bash\nprintf "%s\\n" "🚀"\npwd';
+  assert.ok(Buffer.byteLength(script) > 128 * 1024);
+  manager.wrapWithSandboxArgv = async () => ({
+    argv: ['/bin/bash', '-c', script],
+    env: { PATH: process.env.PATH },
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    workspaceIdentity: { path: root, dev: String(identity.dev), ino: String(identity.ino) },
+    manager,
+  });
+  t.after(async () => {
+    await sandbox.close();
+    await rm(root, { recursive: true });
+  });
+  const result = await sandbox.execute({ ...request, maxOutputBytes: 1024 });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout, `🚀\n${root}\n`);
+});
 
 function fakeManager(
   options: {
@@ -1062,6 +1094,51 @@ test('masks a host credential for only its injection host and restores the paren
     mode: 'mask',
     onExtractNoMatch: 'error',
   });
+});
+
+test('passes upload credential routing to SRT while keeping the GitHub token masked', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const original = process.env.GH_TOKEN;
+  const token = 'ghs_test_only_not_a_real_credential';
+  const fake = fakeManager({
+    wrappedEnvironment: { GH_TOKEN: 'fake_value_upload_sentinel' },
+    beforeWrap: async () => {
+      assert.equal(process.env.GH_TOKEN, token);
+    },
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    allowedDomains: [...GITHUB_ALLOWED_DOMAINS],
+    maskedEnvironment: {
+      variables: gitHubMaskedCredentialVariables('github.com'),
+      async resolve() {
+        return gitHubCommandCredentialEnvironment({ value: token });
+      },
+    },
+    manager: fake.manager,
+  });
+  t.after(() => sandbox.close());
+
+  const result = await sandbox.execute({
+    ...request,
+    command: 'printf %s "$GH_TOKEN"',
+  });
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, 'fake_value_upload_sentinel');
+  assert.equal(process.env.GH_TOKEN, original);
+  assert.deepEqual(
+    fake.config?.credentials?.envVars?.find(variable => variable.name === 'GH_TOKEN'),
+    {
+      name: 'GH_TOKEN',
+      extract: '^(.+)$',
+      injectHosts: ['api.github.com', 'uploads.github.com'],
+      mode: 'mask',
+      onExtractNoMatch: 'error',
+    },
+  );
+  assert.deepEqual(fake.config?.network.tlsTerminate, {});
 });
 
 test('keeps trusted public command context out of credential masking', async t => {
