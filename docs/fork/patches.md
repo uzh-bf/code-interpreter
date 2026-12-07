@@ -1097,3 +1097,7 @@ Its monitor records only the bounded pairing outcome and component.
 ## Upstream v1.11.1
 
 Adopt upstream commit `4f35385` for large Linux sandbox launch arguments and linked worktree removal. All seven affected worker-package files match the tagged release. This update requires no fork-specific conflict resolution.
+
+## Upstream v1.28.0
+
+The upgrade from `4f35385` to `c2f659c` introduces leased-work draining, worker recovery after interrupted mutations, and bridge checkpoint and restore changes. The integration retains upstream's worker implementation. Three paths overlap with the fork. CI combines the upstream sandbox checks with fork qualification jobs, the public OpenAPI document gains the optional bounded command-failure details, and the bridge tests retain fork authentication coverage alongside the upstream worktree capabilities. The package publication guard remains restricted to upstream.

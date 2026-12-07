@@ -294,12 +294,30 @@ jobs:
       - name: Install Redis for ledger integration tests
         run: sudo apt-get update && sudo apt-get install -y redis-server
 
+      - name: Verify isolated Redis AOF reopen after process exit
+        run: bun test src/test/redis.test.ts
+
       - name: Verify fleet admission with isolated Redis
         run: |
           redis_socket="$RUNNER_TEMP/byom-admission.sock"
           redis-server --port 0 --unixsocket "$redis_socket" --save '' --appendonly no --daemonize yes
           trap 'redis-cli -s "$redis_socket" shutdown nosave' EXIT
           BRIDGE_TEST_REDIS_URL="$redis_socket" bun test src/bridge/fleet.test.ts src/workspace-tools/requests.test.ts
+
+      - name: Verify retained workspace restore after a lost reply
+        run: |
+          # The fixture needs a real ext4/XFS mount and Redis with WAITAOF.
+          scratch=$(mktemp -d "$RUNNER_TEMP/restore.XXXXXX")
+          trap 'rmdir "$scratch"' EXIT
+          docker run --rm \
+            -v "$scratch:/recovery" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" \
+            -w /workspace/service \
+            -e CHECKPOINT_TEST_ROOT=/recovery \
+            oven/bun:1.4.4-debian@sha256:93d5032fe06d163427822dc1598f420363759bb18155c9cc90eb1be05a64a19e \
+            bash -ec 'apt-get -qq update; apt-get -qq install -y git redis-server >/dev/null;
+              exec setpriv --reuid="$1" --regid="$2" --clear-groups bun test src/bridge/retained-worker-restore.spec.ts' \
+            bash "$(id -u)" "$(id -g)"
 
       - name: Build service
         run: bun run build
@@ -391,13 +409,14 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm ci
       - run: npm run build
-      - name: Linked worktree lane and root Git metadata containment
+      - name: Linked worktree lane and root Git metadata containment and checkpoint isolation
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
         run: >-
           node --test
           dist/linked-worktrees-live.test.js
           dist/root-git-denies-live.test.js
+          dist/checkpoint-isolation-live.test.js
 
   lambda-microvm-provisioning:
     name: Lambda MicroVM Provisioning
