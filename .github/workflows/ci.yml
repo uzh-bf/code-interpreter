@@ -307,6 +307,7 @@ jobs:
       - name: Verify retained workspace restore after a lost reply
         run: |
           # The fixture needs a real ext4/XFS mount and Redis with WAITAOF.
+          npm ci --prefix ../packages/code --omit=dev --ignore-scripts
           scratch=$(mktemp -d "$RUNNER_TEMP/restore.XXXXXX")
           trap 'rmdir "$scratch"' EXIT
           docker run --rm \
