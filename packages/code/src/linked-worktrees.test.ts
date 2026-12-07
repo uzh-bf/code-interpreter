@@ -20,11 +20,13 @@ import {
   linkedWorktreeWorkspaceId,
   verifyLinkedWorktree,
 } from './linked-worktrees.js';
+import { NativeWorkspaceCommandPool as CommandPool } from './native-pool.js';
 import { LocalWorkspaceTools, WorkspaceToolError } from './workspace.js';
 
+import type { WorkspaceRootAdmissionPolicy } from './workspace.js';
 import type { NativeWorkspaceCommandPool } from './native-pool.js';
 import type { NativeProcessSandboxOptions } from './native-process.js';
-import type { WorkspaceToolRequest } from './protocol.js';
+import type { WorkspaceExecuteCommandRequest, WorkspaceToolRequest } from './protocol.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -164,6 +166,7 @@ async function laneTools(
   root: string,
   pool?: NativeWorkspaceCommandPool,
   onRelease?: (root: string) => void,
+  admitFileRoot?: WorkspaceRootAdmissionPolicy,
 ) {
   const delegate = await LocalWorkspaceTools.create({
     repositoryInstructions: false,
@@ -180,6 +183,7 @@ async function laneTools(
           root,
           command: { workspaceRoot: root } as NativeProcessSandboxOptions,
           repositoryInstructions: false,
+          admitFileRoot,
           writable: true,
         },
       ],
@@ -223,6 +227,30 @@ test('lane file tools are confined to the worktree and report the public workspa
       path: 'README.md',
     }),
   );
+});
+
+test('linked lane file registration enforces the source root policy', async (t) => {
+  const { parent, root } = await checkout();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const lane = await verifyLinkedWorktree(root, 'task-a');
+  const seen: string[] = [];
+  const tools = await laneTools(root, undefined, undefined, (identity) => {
+    seen.push(identity.path);
+    return false;
+  });
+  const request = {
+    protocolVersion: 1, operation: 'write_file', workspaceId: 'repo',
+    path: 'denied.txt', content: 'denied',
+  } as const;
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(tools.execute({ ...request, worktree: 'task-a' }), {
+      code: 'REGISTRATION_INVALID', message: 'Invalid workspace registration',
+    });
+  }
+  assert.deepEqual(seen, [lane.root]);
+  await assert.rejects(stat(join(lane.root, request.path)), { code: 'ENOENT' });
+  await tools.execute(request);
+  assert.equal(await readFile(join(root, request.path), 'utf8'), 'denied');
 });
 
 test('lane writes create missing parents inside the worktree and report missing files', async (t) => {
@@ -344,4 +372,139 @@ test('a removed lane releases its command root and credential route', async (t) 
     ['register', 'execute', 'unregister'],
   );
   assert.deepEqual(released, [join(root, '.worktrees', 'task-a')]);
+});
+
+test('a detached lane command runs in its own executor while the lane keeps working', async (t) => {
+  const { parent, root } = await checkout();
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  const executors: Array<{ root: string; requests: WorkspaceExecuteCommandRequest[]; closed: boolean }> = [];
+  let releaseBackground!: () => void;
+  const backgroundFinished = new Promise<void>((resolve) => { releaseBackground = resolve; });
+  let backgroundStarted!: () => void;
+  const backgroundRunning = new Promise<void>((resolve) => { backgroundStarted = resolve; });
+  const pool = new CommandPool(new Map([['repo', { workspaceRoot: root }]]), 2, (options) => {
+    const executor = { root: options.workspaceRoot, requests: [] as WorkspaceExecuteCommandRequest[], closed: false };
+    executors.push(executor);
+    return {
+      async prepare() {},
+      async close() {
+        executor.closed = true;
+      },
+      async execute(request) {
+        executor.requests.push(request);
+        if (request.command === 'npm test') {
+          backgroundStarted();
+          await backgroundFinished;
+        }
+        return { ...request, stdout: request.command, stderr: '', exitCode: 0, timedOut: false, truncated: false };
+      },
+    };
+  });
+  const tools = await laneTools(root, pool);
+  const command = {
+    protocolVersion: 1 as const,
+    operation: 'execute_command' as const,
+    workspaceId: 'repo',
+    worktree: 'task-a',
+  };
+  const id = linkedWorktreeWorkspaceId('repo', 'task-a');
+  const laneRoot = join(root, '.worktrees', 'task-a');
+
+  const background = tools.execute({ ...command, command: 'npm test', detached: true });
+  await backgroundRunning;
+  const ordinary = await tools.execute({ ...command, command: 'git status' });
+  assert.equal(ordinary.workspaceId, 'repo');
+  assert.deepEqual(await tools.whileIdle('repo', 'task-a', async () => 'retired'), { ran: false });
+  assert.deepEqual(executors, [
+    {
+      root: laneRoot,
+      requests: [{ protocolVersion: 1, operation: 'execute_command', workspaceId: id, command: 'npm test' }],
+      closed: false,
+    },
+    {
+      root: laneRoot,
+      requests: [{ protocolVersion: 1, operation: 'execute_command', workspaceId: id, command: 'git status' }],
+      closed: false,
+    },
+  ]);
+
+  releaseBackground();
+  const result = await background;
+  assert.equal(result.workspaceId, 'repo');
+  assert.equal(result.operation === 'execute_command' && result.stdout, 'npm test');
+  assert.deepEqual(await tools.whileIdle('repo', 'task-a', async () => 'retired'), { ran: true, value: 'retired' });
+  assert.deepEqual(executors.map((executor) => executor.closed), [true, true]);
+  await pool.close();
+});
+
+test('Linux removal recovers only the verified metadata of a removed worktree', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const cases = [
+    { name: 'relative Git path', error: "error: failed to delete '.git/worktrees/task-a': Device or resource busy" },
+    { name: 'absolute Git path', error: "error: failed to delete '$metadata': Device or resource busy" },
+    { name: 'localized Git error', error: "error: no se pudo eliminar '$metadata': Dispositivo o recurso ocupado" },
+    { name: 'checkout still exists', error: "error: failed to delete '.git/worktrees/task-a': Device or resource busy", keepCheckout: true },
+    { name: 'metadata changed', error: "error: failed to delete '.git/worktrees/task-a': Device or resource busy", changeMetadata: true },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async (t) => {
+      const { parent, root } = await checkout();
+      t.after(() => rm(parent, { recursive: true, force: true }));
+      const lane = await verifyLinkedWorktree(root, 'task-a');
+      const metadata = join(lane.commonGitDir, 'worktrees', 'task-a');
+      const stderr = `${scenario.error.replace('$metadata', () => metadata)}\n`;
+      const local = await LocalWorkspaceTools.create({
+        repositoryInstructions: false,
+        workspaces: [{ id: 'repo', root, writable: true }],
+      });
+
+      const tools = new LinkedWorktreeWorkspaceTools({
+        delegate: {
+          capabilities: local.capabilities,
+          async execute(request) {
+            assert.equal(request.operation, 'execute_command');
+            assert.equal(request.command, 'LC_ALL=C git worktree remove -- .worktrees/task-a');
+            if (!scenario.keepCheckout) await rm(lane.root, { recursive: true });
+            if (scenario.changeMetadata) await writeFile(join(metadata, 'unexpected'), 'new entry');
+            return {
+              operation: 'execute_command',
+              protocolVersion: 1,
+              workspaceId: 'repo',
+              exitCode: 255,
+              stdout: '',
+              stderr,
+              truncated: false,
+              timedOut: false,
+            };
+          },
+        },
+        sources: new Map([['repo', {
+          root,
+          command: { workspaceRoot: root },
+          repositoryInstructions: false,
+          writable: true,
+        }]]),
+      });
+
+      const result = await tools.execute({
+        protocolVersion: 1,
+        operation: 'execute_command',
+        workspaceId: 'repo',
+        command: 'git worktree remove .worktrees/task-a',
+      });
+      assert.equal(result.operation, 'execute_command');
+      if (scenario.keepCheckout || scenario.changeMetadata) {
+        assert.equal(result.exitCode, 255);
+        assert.equal(result.stderr, stderr);
+        await stat(join(metadata, 'gitdir'));
+        if (scenario.keepCheckout) await stat(lane.root);
+        if (scenario.changeMetadata) await stat(join(metadata, 'unexpected'));
+      } else {
+        assert.equal(result.exitCode, 0, result.stderr);
+        await assert.rejects(stat(metadata), { code: 'ENOENT' });
+      }
+      await git(root, 'rev-parse', '--verify', 'task-a');
+    });
+  }
 });

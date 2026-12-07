@@ -715,7 +715,9 @@ Drop when upstream provides equivalent readiness and bounded-failure coverage.
 Required behavior: retry only ECONNREFUSED before an accepted response, preserve
 signed bytes, prohibit redirects, and enforce one absolute deadline and caller
 cancellation across attempts. Re-arm distant timers without 32-bit overflow.
-A timeout, reset, response or ambiguous acceptance never permits a replay.
+An explicit 503 `runner_draining` refusal before parsing or execution can
+retry under its own attempt cap and the same absolute deadline. Timeouts,
+resets, other responses and ambiguous acceptance never permit a replay.
 
 Owned paths: `service/src/sandbox-backend/http.ts`,
 `service/src/sandbox-backend/http.test.ts` and
@@ -1069,3 +1071,35 @@ Additional execution references, not replay units:
 - `docs/project/2026-10-24-codeapi-sustained-load-plan.md`
 - `docs/project/2026-10-25-codeapi-production-qualification-plan.md`
 - `docs/project/2026-10-25-upstream-v1.10.13-plan.md`
+
+### Re-audit basis: upstream v1.11.0
+
+The release builds on v1.10.13 at `2fa9f0d` and integrates `c7bf37d`
+into the fork baseline `f154dd6`. Adopt the upstream file-store pairing check,
+workspace cleanup receipts, detached commands, PDF extraction updates and
+graceful drain behind its existing opt-in. Preserve issuer-scoped storage
+identity, cancellation and guest cleanup, external replica ownership, and
+restricted monitoring peers. An unregistered upload session produces the
+bounded log reason `upload_session_unknown` and the upstream HTTP error
+code. The worker publishing job remains restricted to the upstream repository.
+
+The four merge conflicts were in the worker sandbox Deployment, its chart
+values, and the HTTP sandbox backend with its tests. The chart retains
+external replica ownership and fork security settings while admitting
+upstream's optional drain lifecycle. The HTTP backend combines bounded
+pre-execution drain refusals with the existing connection-refusal and
+cancellation rules. Other overlapping paths retain the compatible changes
+from both parents. The incoming worker publication workflow
+(`.github/workflows/code-package.yml`) keeps its upstream-only repository
+guard. The file server retains missing-bucket readiness and store pairing.
+Its monitor records only the bounded pairing outcome and component.
+
+## Upstream v1.11.1
+
+Adopt upstream commit `4f35385` for large Linux sandbox launch arguments and linked worktree removal. All seven affected worker-package files match the tagged release. This update requires no fork-specific conflict resolution.
+
+## Upstream v1.28.0
+
+The upgrade from `4f35385` to `c2f659c` introduces leased-work draining, worker recovery after interrupted mutations, and bridge checkpoint and restore changes. The integration retains upstream's worker implementation. Three paths overlap with the fork. CI combines the upstream sandbox checks with fork qualification jobs, the public OpenAPI document gains the optional bounded command-failure details, and the bridge tests retain fork command-timeout cases alongside upstream worktree lifecycle and owner-scope expectations. The package publication guard remains restricted to upstream.
+
+The bridge assigns the new worktree owner scope for verified LibreChat JWT and OpenID reuse principals. The fork also accepts verified external issuers. Their principals receive no worktree owner scope under this release. Enabling that capability would require a separate authorization decision and contract tests.
