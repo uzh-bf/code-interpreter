@@ -288,6 +288,13 @@ Do not combine `--environment` with `--worker-dir`, `--default-workspace`,
 For a personal machine, use the default `restricted` policy and explicitly
 allow only required network destinations.
 
+On a personal Mac where commands must run a preview server or a headless browser,
+use `--command-policy-preset restricted-local`. Outbound traffic stays on the
+allowlist, but commands can reach every loopback service on the machine and other
+machines may reach their servers. Read
+[what it exposes](../SECURITY-MAINTENANCE.md#byom-worker-command-policies) first.
+On Linux it adds nothing to `restricted`.
+
 For a separately secured VM whose outer boundary is managed by the operator,
 the worker may use:
 
@@ -426,9 +433,21 @@ the worker alone:
 sudo systemctl kill --kill-whom=main --signal=SIGTERM librechat-code.service
 ```
 
-The worker also raises the OOM score of the commands it spawns, so the kernel
-kills a runaway command before the worker. With `OOMPolicy=continue` that
-command fails as an ordinary result, and its workspace stays usable.
+The worker also raises the OOM scores of its native executor (250) and of the
+commands that executor spawns (500), so the kernel kills a runaway command
+first, then the executor, and the worker last. With `OOMPolicy=continue` that
+command fails as an ordinary result, and its workspace stays usable. A host that
+stalls past the 60 s registration while it reclaims memory no longer quarantines
+the lanes that were running: the worker registers again and re-sends the
+results Code API refused because the registration had expired.
+
+A native executor that stops answering at its command deadline no longer
+quarantines its lane by itself on Linux. The executor is a child subreaper, so
+every process its commands start stays beneath it, even after `setsid` or a
+double fork. The worker stops the executor, kills every live process beneath
+it, and settles the command as an ordinary failure once all of them have exited.
+When it cannot confirm that within 5 s, for example because a process is stuck
+in uninterruptible I/O, and on macOS, the lane is quarantined as before.
 
 An existing unit keeps `TimeoutStopSec=35s`, `KillMode=control-group` and the
 default `OOMPolicy=stop` until it is changed. Install
@@ -562,12 +581,24 @@ replace the local clear command.
 Never clear quarantine merely to make the worker start. It represents a setup,
 command, cancellation, or settlement whose effects may be incomplete.
 
+The worker resumes a root or linked-worktree lane by itself in two cases. After
+a restart, it resumes a lane whose only markers are mutations an earlier
+incarnation left pending. While running, it resumes a lane once no assignment
+runs, when every marker belongs to an assignment whose process provably exited
+and whose quarantine receipt Code API accepted. In both cases the lane's next
+call is answered once with `WORKSPACE_INTERRUPTED` (the change may be partly
+applied) and the call after it runs normally. Worktree creation or removal,
+environment setup, programmatic execution, and a command whose executor was lost
+still need the procedure above. The log names each quarantine and its cause
+(`<lane> quarantined (<assignment>): …`) and each live resume (`resumed <lane>
+after an interrupted <operation> (…) without a restart`).
+
 ### Disk filled by task worktrees
 
 Agents that create one linked worktree per task under `<checkout>/.worktrees/`
 leave each one behind with its own dependencies and build output. A worker with
 `--linked-worktree-lanes` retires stale ones automatically: two minutes after
-startup, every six hours, and before managed setup would be deferred for low
+startup, hourly on Linux (every six hours elsewhere), and before managed setup would be deferred for low
 space. Only verified linked worktrees in writable roots that are idle for seven
 days, clean, unlocked, outside any merge or rebase, unquarantined, and whose
 `HEAD` is on a remote-tracking ref or already in the default branch by content
@@ -578,6 +609,12 @@ fetches. Branches are kept; restore one with
 `git worktree add .worktrees/<name> <branch>`. The
 [worker package guide](../../packages/code/README.md#retiring-stale-linked-worktrees)
 lists every condition.
+
+At 85% filesystem usage on Linux, the worker can also reclaim ignored
+dependencies and build output from verified, clean, published worktrees idle
+for at least 24 hours. It reserves the lane during cleanup and keeps its
+checkout and Git history. This can free space before a worktree reaches the
+full retirement age.
 
 Each pass logs `worktree retirement: retired N, kept M (reason counts)`. To see
 why a particular worktree is kept, restart once with

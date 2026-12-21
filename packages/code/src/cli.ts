@@ -50,12 +50,15 @@ import {
 import { RuntimeWorkspaceCommandSandbox } from './workspace-runtime.js';
 import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-pool.js';
+import { commandResourcesEnabled } from './command-resources.js';
 import { GitWorktreeWorkspaceTools, internalWorkspaceId } from './workspace-instances.js';
 import { LaneGitWorkspaceTools, ownsGitMetadata, ownsLinkedWorktreeMetadata } from './lane-git.js';
 import { LINKED_WORKTREE_DIRECTORY, LinkedWorktreeWorkspaceTools, verifyLinkedWorktree } from './linked-worktrees.js';
 import { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { GitWorktreeManager } from './worktrees.js';
 import {
+  WORKTREE_BUILD_RECLAIM_INTERVAL_MS,
+  WORKTREE_BUILD_RECLAIM_PERCENT,
   WorktreeRetirementScheduler,
   worktreeRetirementSettings,
 } from './worktree-retirement.js';
@@ -586,6 +589,14 @@ async function run(
   ) {
     throw new Error(
       'A permissive command policy preset requires native-srt workspace commands',
+    );
+  }
+  if (
+    commandPolicy.network.allowOwnedUnixSockets &&
+    process.platform !== 'darwin'
+  ) {
+    process.stderr.write(
+      `librechat-code: ${commandPolicy.preset} adds nothing to restricted on this platform; its loopback and Unix socket grants apply on macOS only\n`,
     );
   }
   const github =
@@ -1224,8 +1235,13 @@ async function run(
         }
       : {}),
   };
+  const commandResources = commandResourcesEnabled({
+    optOut: args.includes('--no-command-resources'),
+    enabled: process.env.LIBRECHAT_CODE_COMMAND_RESOURCES,
+  });
   const nativeOptionsForWorkspace = (workspaceId: string): NativeProcessSandboxOptions => ({
     ...nativeOptions,
+    commandResources,
     resources: environments.find(environment => environment.definition.name === workspaceId)?.resources,
   });
   const nativeCommandSandbox =
@@ -1256,6 +1272,7 @@ async function run(
         ? { programmaticLanguages: ['bash'] }
         : {}),
       ...(detachedCommands ? { commandFeatures: ['detached'] } : {}),
+      ...(commandResources && nativeCommandSandbox ? { commandResultFeatures: ['resources'] } : {}),
       commandSandbox:
         nativeCommandSandbox ??
         new RuntimeWorkspaceCommandSandbox({
@@ -1446,6 +1463,10 @@ async function run(
       ? new WorktreeRetirementScheduler({
           activity: linkedWorktreeTools,
           idleMs: worktreeRetirement.idleMs,
+          ...(process.platform === 'linux' && {
+            reclaimAtPercent: WORKTREE_BUILD_RECLAIM_PERCENT,
+            intervalMs: WORKTREE_BUILD_RECLAIM_INTERVAL_MS,
+          }),
           sources: retirementSources.map((root) => ({
             workspaceId: root.id,
             root: root.root,
@@ -1594,10 +1615,21 @@ async function run(
       onCommandFailure: event => {
         process.stderr.write(commandFailureLogLine(event));
       },
-      onResume: ({ workspaceId, worktree, operation, ageMs, reset }) => {
+      onQuarantine: ({ workspaceId, worktree, assignmentId, error }) => {
+        const cause = error.cause instanceof Error
+          ? `: ${error.cause instanceof BridgeProtocolError && error.cause.code ? `${error.cause.code} ` : ''}${error.cause.message}`
+          : '';
+        process.stderr.write(
+          `librechat-code: ${workspaceId ?? 'workspace'}${worktree ? `/${worktree}` : ''} quarantined (${assignmentId}): ${error.message}${cause}`.slice(0, 600) + '\n',
+        );
+      },
+      onLapse: ({ gapMs }) => {
+        process.stderr.write(`librechat-code: re-registered ${Math.round(gapMs / 1000)} s after the last registration; Code API may have expired it\n`);
+      },
+      onResume: ({ workspaceId, worktree, operation, ageMs, reset, live }) => {
         const lane = `${workspaceId}${worktree ? `/${worktree}` : ''}`;
         const age = `${Math.round(ageMs / 1000)} s old`;
-        if (reset) return void process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})\n`);
+        if (reset) return void process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})${live ? ' without a restart' : ''}\n`);
         const root = roots.find((candidate) => candidate.id === workspaceId)?.root ?? '<root>';
         const directory = worktree ? join(root, LINKED_WORKTREE_DIRECTORY, worktree) : root;
         process.stderr.write(

@@ -1,8 +1,8 @@
-import { readFileSync, writeFileSync } from 'node:fs';
-import { NativeSrtWorkspaceCommandSandbox } from './native-sandbox.js';
+import { NativeSrtWorkspaceCommandSandbox, oomScoredSpawn, raiseOomScore } from './native-sandbox.js';
 import { NativeWorkspaceProgrammaticExecutor } from './native-programmatic.js';
 import { WorkspaceToolError } from './workspace.js';
 import { commandFailureDiagnostic } from './command-diagnostics.js';
+import { adoptOrphans, reapAdoptedOrphans } from './process-tree.js';
 import type { NativeSrtWorkspaceCommandSandboxOptions } from './native-sandbox.js';
 import type {
   BridgeWorkspaceProgrammaticRequest,
@@ -24,17 +24,27 @@ let credentials: Record<string, string> = {};
 let wrappedCommand: string | undefined;
 
 if (!process.send) throw new Error('Native executor requires IPC');
-/** Commands inherit this, so the kernel's OOM killer picks a runaway command before the worker. */
-const EXECUTOR_OOM_SCORE_ADJ = 500;
-if (process.platform === 'linux') {
-  try {
-    const path = '/proc/self/oom_score_adj';
-    if (Number(readFileSync(path, 'utf8')) < EXECUTOR_OOM_SCORE_ADJ)
-      writeFileSync(path, String(EXECUTOR_OOM_SCORE_ADJ));
-  } catch {
-    // Best effort: a host may forbid it, which leaves the kernel's default choice.
+/**
+ * The kernel's OOM killer picks a runaway command first, then this executor, then the worker:
+ * losing the executor leaves its command's outcome unknown, so the lane needs an operator.
+ */
+const EXECUTOR_OOM_SCORE_ADJ = 250;
+const COMMAND_OOM_SCORE_ADJ = 500;
+raiseOomScore(EXECUTOR_OOM_SCORE_ADJ);
+/** Lets the parent prove that a silent executor's command tree stopped (see `stopProcessTree`). */
+const commandTreeContained = adoptOrphans();
+/** Command leaders Node still owns and will reap itself. */
+const spawned = new Set<number>();
+const scoredSpawn = oomScoredSpawn(COMMAND_OOM_SCORE_ADJ);
+const spawnCommand: typeof scoredSpawn = (command, args, options) => {
+  const child = scoredSpawn(command, args, options);
+  const { pid } = child;
+  if (pid != null) {
+    spawned.add(pid);
+    child.once('exit', () => spawned.delete(pid));
   }
-}
+  return child;
+};
 function reply(message: object): void {
   if (!process.connected) return;
   try {
@@ -135,6 +145,7 @@ process.on('message', async (raw: unknown) => {
       programmaticFileUpstream = upstream;
       sandbox = new NativeSrtWorkspaceCommandSandbox({
         ...options,
+        spawnCommand,
         ...(variables
           ? {
               maskedEnvironment: {
@@ -150,6 +161,7 @@ process.on('message', async (raw: unknown) => {
           : {}),
       });
       await sandbox.prepare();
+      result = { commandTreeContained: await commandTreeContained };
     } else if (message.type === 'execute' && sandbox) {
       active = { id: message.id, controller: new AbortController() };
       credentials = message.credentials ?? {};
@@ -237,5 +249,6 @@ process.on('message', async (raw: unknown) => {
     credentials = {};
     wrappedCommand = undefined;
     busy = false;
+    if (await commandTreeContained) await reapAdoptedOrphans(spawned);
   }
 });

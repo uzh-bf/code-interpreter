@@ -1103,3 +1103,9 @@ Adopt upstream commit `4f35385` for large Linux sandbox launch arguments and lin
 The upgrade from `4f35385` to `c2f659c` introduces leased-work draining, worker recovery after interrupted mutations, and bridge checkpoint and restore changes. The integration retains upstream's worker implementation. Three paths overlap with the fork. CI combines the upstream sandbox checks with fork qualification jobs, the public OpenAPI document gains the optional bounded command-failure details, and the bridge tests retain fork command-timeout cases alongside upstream worktree lifecycle and owner-scope expectations. The package publication guard remains restricted to upstream.
 
 The bridge assigns the new worktree owner scope for verified LibreChat JWT and OpenID reuse principals. The fork also accepts verified external issuers. Their principals receive no worktree owner scope under this release. Enabling that capability would require a separate authorization decision and contract tests.
+
+## Upstream v1.29.3
+
+Integrate the eight upstream commits through `071f065` on top of v1.28.0. The two sandbox image builds include the offline React builder and preserve read access to the fork's sandbox helpers. Compose carries the command resource flag alongside the fork's JWT trust configuration. The bridge registration tests combine the upstream lane and resource capability matrix with the fork's configured timeout cases. CI runs the artifact runtime and sandbox checks alongside the fork's cancellation, process cleanup and retained restore checks.
+
+The artifact builder compiles React sources into a bundle. Offline screenshot capture remains a separate consumer that accepts a single HTML document. A caller cannot pass the builder's entry page alone to that profile because the page references separate scripts and styles.

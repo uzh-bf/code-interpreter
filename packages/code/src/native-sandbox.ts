@@ -10,7 +10,7 @@ import {
   resolve,
   sep,
 } from 'node:path';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, readFileSync, writeFileSync } from 'node:fs';
 import type { Dirent, Stats } from 'node:fs';
 import { access, mkdtemp, open, readdir, realpath, rm, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
@@ -36,6 +36,7 @@ import {
 } from './private-storage.js';
 import { WorkspaceToolError } from './workspace.js';
 import { OutputBuffer, renderCommandOutput } from './output.js';
+import { meterCommand } from './command-resources.js';
 import { restoreScratchTraversal } from './native-scratch.js';
 import { writeLinkedWorktreeGitGuard } from './linked-worktree-git-guard.js';
 
@@ -170,6 +171,41 @@ type SpawnCommand = (
   options: SpawnOptionsWithoutStdio,
 ) => ChildProcessWithoutNullStreams;
 
+const OOM_SCORE_ADJ = '/proc/self/oom_score_adj';
+
+/** Raises this process's OOM score to at least `value` and returns the previous one. Best effort, Linux only. */
+export function raiseOomScore(value: number): number | undefined {
+  if (process.platform !== 'linux') return undefined;
+  try {
+    const previous = Number(readFileSync(OOM_SCORE_ADJ, 'utf8'));
+    if (previous < value) writeFileSync(OOM_SCORE_ADJ, String(value));
+    return previous;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Spawns at `score` or above: fork copies the score, and this process returns to its own at
+ * once, so the kernel's OOM killer picks a runaway command before the executor that runs it.
+ */
+export function oomScoredSpawn(score: number, spawner: SpawnCommand = spawn): SpawnCommand {
+  return (command, args, options) => {
+    const previous = raiseOomScore(score);
+    try {
+      return spawner(command, args, options);
+    } finally {
+      if (previous != null && previous < score) {
+        try {
+          writeFileSync(OOM_SCORE_ADJ, String(previous));
+        } catch {
+          // A host that refuses the lower score keeps the executor at the command's, as before.
+        }
+      }
+    }
+  };
+}
+
 export interface NativeSrtWorkspaceCommandSandboxOptions {
   /** Explicit operator-approved stores, never inferred from process environment. */
   resources?: import('./environment-resources.js').LoadedEnvironmentResource[];
@@ -191,6 +227,8 @@ export interface NativeSrtWorkspaceCommandSandboxOptions {
   environment?: NodeJS.ProcessEnv;
   manager?: NativeSandboxManager;
   spawnCommand?: SpawnCommand;
+  /** Set to false to run commands unmeasured, with no `resources` on their results. */
+  commandResources?: boolean;
   homeDirectory?: string;
   platform?: NodeJS.Platform;
   /** Trusted shell path used by SRT on POSIX hosts. */
@@ -591,10 +629,24 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         'REGISTRATION_INVALID',
       );
     }
+    const commandPolicy = normalizeNativeSrtCommandPolicy(
+      this.options.commandPolicy,
+    );
     const dependencies = await this.manager.checkDependenciesAsync();
     if (dependencies.errors.length > 0) {
       throw new WorkspaceToolError(
         `Native sandbox dependencies are unavailable: ${dependencies.errors.join('; ')}`,
+        'COMMAND_UNAVAILABLE',
+      );
+    }
+    // Without seccomp, SRT on Linux only warns and leaves every Unix socket open.
+    if (
+      commandPolicy.network.allowOwnedUnixSockets &&
+      this.platform === 'linux' &&
+      dependencies.warnings.some(warning => warning.includes('seccomp'))
+    ) {
+      throw new WorkspaceToolError(
+        `The ${commandPolicy.preset} command policy requires seccomp to block Unix sockets`,
         'COMMAND_UNAVAILABLE',
       );
     }
@@ -683,9 +735,6 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     const rootGitMetadataDenies = lane
       ? []
       : await collectGitMetadataDenies(root);
-    const commandPolicy = normalizeNativeSrtCommandPolicy(
-      this.options.commandPolicy,
-    );
     const unrestrictedNetwork =
       commandPolicy.network.outbound === 'unrestricted';
     const network: SandboxRuntimeConfig['network'] = {
@@ -694,6 +743,16 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         strictAllowlist: !unrestrictedNetwork,
         allowAllUnixSockets: commandPolicy.network.allowAllUnixSockets,
         allowLocalBinding: commandPolicy.network.allowLocalBinding,
+        ...(commandPolicy.network.allowOwnedUnixSockets
+            ? {
+                  allowUnixSockets: [
+                      root,
+                      ...(canonicalScratchDirectory
+                          ? [canonicalScratchDirectory]
+                          : []),
+                  ],
+              }
+            : {}),
         ...(this.options.maskedEnvironment ? { tlsTerminate: {} } : {}),
     };
     const config: SandboxRuntimeConfig = {
@@ -820,7 +879,8 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         'COMMAND_UNAVAILABLE',
       );
     }
-    const execution = this.executeExclusive(request, signal, undefined, undefined, undefined, undefined, context?.commandDeadlineAtMs);
+    const execution = this.executeExclusive(request, signal, undefined, undefined, undefined, undefined, context?.commandDeadlineAtMs,
+      this.options.commandResources !== false);
     this.execution = execution;
     try {
       return await execution;
@@ -1109,10 +1169,11 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         sandboxScratchDirectory?: string,
         workspaceRoot?: string,
         commandDeadlineAtMs?: number,
+        measured = false,
   ): Promise<WorkspaceExecuteCommandResult> {
     try {
       return await withWorkspaceRoot(this.options.workspaceRoot, workspaceRoot ? undefined : this.options.workspaceIdentity,
-        () => this.executeBound(request, signal, trustedEnvironment, customConfig, sandboxScratchDirectory, workspaceRoot, commandDeadlineAtMs));
+        () => this.executeBound(request, signal, trustedEnvironment, customConfig, sandboxScratchDirectory, workspaceRoot, commandDeadlineAtMs, measured));
     } catch (error) {
       if (error instanceof WorkspaceRootAccessError) throw new WorkspaceToolError(error.message, 'REGISTRATION_INVALID');
       throw error;
@@ -1161,6 +1222,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     sandboxScratchDirectory?: string,
     workspaceRoot?: string,
     commandDeadlineAtMs?: number,
+    measured = false,
   ): Promise<WorkspaceExecuteCommandResult> {
     if (this.options.workspaceIdentity && !await matchesWorkspaceRoot(this.options.workspaceRoot, this.options.workspaceIdentity)) {
       throw new WorkspaceToolError('Selected project changed after sandbox admission', 'REGISTRATION_INVALID');
@@ -1264,6 +1326,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         signal,
         trustedEnvironment,
         commandDeadlineAtMs,
+        measured,
       );
     } finally {
       // A successful wrap owns command state even when no child is spawned.
@@ -1309,6 +1372,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
     signal?: AbortSignal,
     trustedEnvironment?: NodeJS.ProcessEnv,
     commandDeadlineAtMs?: number,
+    measured = false,
   ): Promise<WorkspaceExecuteCommandResult> {
     const outputLimit =
             request.maxOutputBytes ??
@@ -1363,6 +1427,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         }
         let settled = false;
         let timedOut = false;
+        const meter = measured ? meterCommand(child.pid, { platform: this.platform }) : undefined;
         const stdout = new OutputBuffer(outputLimit);
         const stderr = new OutputBuffer(outputLimit);
         child.stdout.on('data', (chunk: Buffer) => stdout.append(chunk));
@@ -1380,6 +1445,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         }, timeoutMs);
         const cleanup = (): void => {
           clearTimeout(timer);
+          meter?.stop();
           signal?.removeEventListener('abort', abort);
         };
         child.once('error', error => {
@@ -1401,6 +1467,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
         child.once('close', (code, childSignal) => {
           if (settled) return;
           settled = true;
+          const resources = meter?.finish({ exitCode: code, signal: childSignal, timedOut });
           this.killCommandTree(child);
           cleanup();
           if (signal?.aborted) {
@@ -1439,6 +1506,7 @@ export class NativeSrtWorkspaceCommandSandbox implements WorkspaceCommandSandbox
             ...(childSignal ? { signal: childSignal } : {}),
             ...output,
             timedOut,
+            ...(resources ? { resources } : {}),
           });
         });
       },
