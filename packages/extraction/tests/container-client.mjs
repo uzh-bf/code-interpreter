@@ -54,6 +54,18 @@ for (const Authorization of [undefined, `Bearer ${'0'.repeat(64)}`]) {
 }
 const fixtures = '/tests/fixtures';
 const pages = readFileSync(`${fixtures}/pages.pdf`);
+const count = await send('pdf', pages, '/v1/pdf-page-count');
+assert.equal(count.status, 200);
+assert.deepEqual(count.value, {
+    version: 1,
+    operation: 'document.pdf-page-count',
+    inputSha256: createHash('sha256').update(pages).digest('hex'),
+    pages: 2,
+});
+const longPdf = readFileSync(`${fixtures}/too-many-pages.pdf`);
+const longCount = await send('pdf', longPdf, '/v1/pdf-page-count');
+assert.equal(longCount.status, 200);
+assert.equal(longCount.value.pages, 601);
 const result = await send('pdf', pages);
 assert.equal(result.status, 200);
 assert.deepEqual(
@@ -72,6 +84,21 @@ assert.equal(
         .segments[0].text,
     'Compressed page text'
 );
+const wrappedTable = await send(
+    'pdf',
+    readFileSync(`${fixtures}/wrapped-table.pdf`)
+);
+assert.equal(wrappedTable.status, 200);
+assert.equal(wrappedTable.value.segments.length, 1);
+assert.equal(wrappedTable.value.segments[0].kind, 'page');
+assert.equal(wrappedTable.value.segments[0].index, 1);
+assert.deepEqual(wrappedTable.value.segments[0].text.trim().split(/\s+/), [
+    'Row',
+    'Alpha',
+    'Beta',
+    'Gamma',
+    'Delta',
+]);
 const docx = await send('docx', readFileSync(`${fixtures}/body.docx`));
 assert.equal(docx.status, 200);
 assert.deepEqual(docx.value.segments, [
@@ -84,6 +111,27 @@ assert.deepEqual(docx.value.segments, [
 const form = await send('pdf', readFileSync(`${fixtures}/form-valid.pdf`));
 assert.equal(form.status, 200);
 assert.match(form.value.segments[0].text, /Form content/);
+for (const filter of [
+    'Fl',
+    'FlateDecode',
+    'AHx',
+    'ASCIIHexDecode',
+    'A85',
+    'ASCII85Decode',
+]) {
+    for (const shape of ['scalar', 'array']) {
+        const name = `filter-${filter}-${shape}.pdf`;
+        const response = await send('pdf', readFileSync(`${fixtures}/${name}`));
+        assert.equal(response.status, 200, name);
+        assert.deepEqual(response.value.segments, result.value.segments, name);
+    }
+}
+for (const filter of ['Fl', 'AHx', 'A85']) {
+    const name = `filter-form-${filter}.pdf`;
+    const response = await send('pdf', readFileSync(`${fixtures}/${name}`));
+    assert.equal(response.status, 200, name);
+    assert.deepEqual(response.value.segments, form.value.segments, name);
+}
 const nested = await send('docx', readFileSync(`${fixtures}/nested.docx`));
 assert.equal(nested.status, 200);
 assert.match(
@@ -196,6 +244,10 @@ for (const [name, expected] of [
     assert.equal(response.value.segments[0].text, expected, name);
 }
 const rejectedFixtures = [
+    ['filter-limit-scalar.pdf', 'pdf', 'DECOMPRESSION_LIMIT'],
+    ['filter-limit-array.pdf', 'pdf', 'DECOMPRESSION_LIMIT'],
+    ['filter-unsupported.pdf', 'pdf', 'UNSUPPORTED_ENCODING'],
+    ['filter-chain.pdf', 'pdf', 'UNSUPPORTED_ENCODING'],
     ['font-replacement.pdf', 'pdf', 'UNSUPPORTED_ENCODING'],
     ['font-partial-simple.pdf', 'pdf', 'UNSUPPORTED_ENCODING'],
     ['font-no-resources.pdf', 'pdf', 'UNSUPPORTED_ENCODING'],

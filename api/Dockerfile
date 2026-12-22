@@ -58,7 +58,8 @@ COPY --from=oven/bun:1.4.4-debian /usr/local/bin/bun /usr/local/bin/bun
 #
 # Mirrors docker/Dockerfile.package-init but runs at image-build time so the
 # rendered /pkgs tree can be baked into the runner rootfs. Cache key is the
-# package-init script + javascript-packages.txt; unchanged inputs reuse this
+# package-init script, docker/artifact-runtime and javascript-packages.txt;
+# unchanged inputs reuse this
 # layer across runner rebuilds.
 # ============================================================================
 FROM buildpack-deps:bookworm AS package-builder
@@ -81,6 +82,7 @@ RUN apt-install \
 RUN mkdir -p /pkgs
 
 COPY docker/python-runtime /python-runtime
+COPY docker/artifact-runtime /artifact-runtime
 COPY docker/package-init.sh /package-init.sh
 COPY javascript-packages.txt /javascript-packages.txt
 RUN chmod +x /package-init.sh && FORCE_REBUILD=true /package-init.sh
@@ -256,6 +258,7 @@ RUN dnf install -y --setopt=install_weak_deps=False \
     libkrun \
     socat \
     curl \
+    openssl \
     util-linux \
     grep \
     gawk \
@@ -269,8 +272,9 @@ COPY --from=nsjail-builder /usr/local/bin/sandbox-rootfs-setup /sandbox-rootfs-s
 COPY launcher/entrypoint.sh /usr/local/bin/launcher-entrypoint.sh
 COPY docker/start-direct-sandbox.sh /usr/local/bin/start-direct-sandbox.sh
 COPY docker/sandbox-runner-healthcheck.sh /usr/local/bin/sandbox-runner-healthcheck.sh
+COPY docker/sandbox-runner-drain.sh /usr/local/bin/sandbox-runner-drain.sh
 COPY docker/sandbox-entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/launcher-entrypoint.sh /usr/local/bin/start-direct-sandbox.sh /usr/local/bin/sandbox-runner-healthcheck.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/launcher-entrypoint.sh /usr/local/bin/start-direct-sandbox.sh /usr/local/bin/sandbox-runner-healthcheck.sh /usr/local/bin/sandbox-runner-drain.sh /usr/local/bin/entrypoint.sh
 
 EXPOSE 2000/tcp
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

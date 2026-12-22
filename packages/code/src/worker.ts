@@ -3,12 +3,18 @@ import { randomBytes } from 'node:crypto';
 import {
   BRIDGE_CANCELLED_WORKSPACE_SETTLEMENT_GRACE_MS,
   BRIDGE_PROTOCOL_VERSION,
+  BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
+  BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS,
+  BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS,
   BridgeProtocolError,
   bridgeWorkerPath,
   isBridgeWorkspaceProgrammaticRequest,
   isValidLinkedWorktreeName,
+  isWorkspaceCommandResources,
   isWorkspaceMutationOperation,
   isWorkspaceToolResult,
+  readBridgeCommandFailure,
+  workspaceDetachedCommandKey,
   workspaceIsolationKey,
   workspaceIsolationKeysConflict,
   workspaceIsolationParent,
@@ -19,11 +25,14 @@ import { signBridgeRequest } from './identity.js';
 import { recoverWorkerCredential } from './credential-recovery.js';
 import { isWorkspaceToolRequest, WorkspaceToolError } from './workspace.js';
 import { commandFailureEvent } from './command-diagnostics.js';
+import { pendingMutationReason } from './workspace-guards.js';
 import type { CommandFailureEvent } from './command-diagnostics.js';
 
 import type {
+  WorkspaceCommandResources,
   WorkspaceCommandResultFeature,
   BridgeAssignment,
+  BridgeCommandFailure,
   BridgeLeaseResponse,
   BridgeSandboxRequest,
   BridgeSettlement,
@@ -100,6 +109,17 @@ export interface BridgeWorkerOptions {
   /** Local-only, allowlisted command failure metadata; never contains request data. */
   onCommandFailure?: (event: CommandFailureEvent) => void | Promise<void>;
   onIdentityChange?: (identity: BridgeWorkerIdentity) => void | Promise<void>;
+  /** A lane left with an interrupted mutation and whether Code API reset it; `live` when no restart was needed. */
+  onResume?: (event: InterruptedLane & { ageMs: number; reset: boolean; live?: boolean }) => void;
+  /** A lane one of its assignments quarantined, before its receipt is delivered. */
+  onQuarantine?: (event: {
+    workspaceId?: string;
+    worktree?: string;
+    assignmentId: string;
+    error: BridgeWorkspaceQuarantinedError;
+  }) => void;
+  /** A registration that started this long after the last one: Code API may have expired it in between. */
+  onLapse?: (event: { gapMs: number }) => void;
   onRegistered?: (
     registration: BridgeWorkerRegistrationResponse,
   ) => void | Promise<void>;
@@ -108,8 +128,25 @@ export interface BridgeWorkerOptions {
   incarnationId?: string;
 }
 
+export type InterruptedLane = { workspaceId: string; worktree?: string; operation: string; quarantinedAt: string };
+
+type ResumableLane = InterruptedLane & { clear(): Promise<void>; live?: boolean };
+
 export interface WorkspaceMutationQuarantine {
-  assertAvailable(): Promise<void>;
+  /**
+   * The workspace's markers, when every one records a mutation an earlier incarnation, or an
+   * assignment of this one that `released` names, left pending settlement; `clear` removes
+   * exactly those. Any other marker returns undefined.
+   */
+  findInterrupted?(
+    released?: (assignmentId: string) => boolean,
+  ): Promise<{ operation: string; quarantinedAt: string; clear(): Promise<void> } | undefined>;
+  /**
+   * `isLive` names assignments still running in this worker. A marker one of them
+   * owns is in flight, not left behind, and does not make the workspace unavailable.
+   */
+  assertAvailable(isLive?: (assignmentId: string) => boolean): Promise<void>;
+  hasMarker?(assignmentId: string): Promise<boolean>;
   arm(reason: string, assignmentId?: string): Promise<void>;
   clear(assignmentId?: string): Promise<void>;
   quarantine(
@@ -117,6 +154,12 @@ export interface WorkspaceMutationQuarantine {
     cause?: unknown,
     assignmentId?: string,
   ): Promise<void>;
+  /**
+   * Markers of detached commands, one per assignment and apart from the workspace's
+   * own, which an ordinary mutation may hold at the same time. `assertAvailable`
+   * covers them too.
+   */
+  detached?: Pick<WorkspaceMutationQuarantine, 'arm' | 'clear' | 'quarantine'>;
 }
 
 export interface BridgeWorkerIdentity {
@@ -140,9 +183,19 @@ const DEFAULT_CANCELLATION_TRANSPORT_TIMEOUT_MS = 2_000;
 const CREDENTIAL_REFRESH_SETTLEMENT_GRACE_MS = 1_000;
 const MIN_REGISTRATION_HEARTBEAT_MS = 25;
 const REGISTRATION_RETRY_DELAY_MS = 100;
+/** Consecutive transient heartbeat failures a concurrent run absorbs before stopping every slot. */
+const CONCURRENT_HEARTBEAT_RETRIES = 1;
 const CREDENTIAL_REFRESH_RETRY_DELAY_MS = 100;
 const SETTLEMENT_RETRY_DELAY_MS = 100;
 const REJECTION_ACK_GRACE_MS = 30_000;
+/**
+ * Minimum drain wait: the command ceiling, its settlement reserve, and the retry window for an
+ * acknowledged rejection. A drain extends past it to cover any leased assignment's own deadline.
+ */
+export const WORKER_DRAIN_GRACE_MS =
+  BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS +
+  BRIDGE_WORKSPACE_COMMAND_SETTLEMENT_RESERVE_MS +
+  REJECTION_ACK_GRACE_MS;
 const MAX_SETTLEMENT_ERROR_LENGTH = 4_096;
 
 export function reconnectDelayMs(
@@ -203,6 +256,7 @@ function workspaceCapabilitiesMatch(
 ): boolean {
   return (
     advertised.protocolVersion === executor.protocolVersion &&
+    advertised.worktreeOwnerScope === executor.worktreeOwnerScope &&
     advertised.operations.length === executor.operations.length &&
     advertised.operations.every(
       (operation, index) => operation === executor.operations[index],
@@ -232,6 +286,11 @@ function workspaceCapabilitiesMatch(
       (feature, index) => feature === executor.commandResultFeatures?.[index],
     ) ??
       executor.commandResultFeatures == null) &&
+    advertised.commandFeatures?.length === executor.commandFeatures?.length &&
+    (advertised.commandFeatures?.every(
+      (feature, index) => feature === executor.commandFeatures?.[index],
+    ) ??
+      executor.commandFeatures == null) &&
     advertised.programmaticLanguages?.length ===
       executor.programmaticLanguages?.length &&
     (advertised.programmaticLanguages?.every(
@@ -329,7 +388,9 @@ function registrationCompatibleCapabilities(
     editFileFeatures: _editFileFeatures,
     listFileFeatures: _listFileFeatures,
     commandResultFeatures: _commandResultFeatures,
+    commandFeatures: _commandFeatures,
     programmaticLanguages: _programmaticLanguages,
+    worktreeOwnerScope: _worktreeOwnerScope,
     ...compatibleWorkspaceTools
   } = workspaceTools;
   return {
@@ -427,17 +488,26 @@ function supportedWorkspaceCapabilities(
   const commandResultFeatures = desired.commandResultFeatures?.filter((feature) =>
     registration.supportedWorkspaceCommandResultFeatures?.includes(feature),
   );
+  const commandFeatures = desired.commandFeatures?.filter((feature) =>
+    registration.supportedWorkspaceCommandFeatures?.includes(feature),
+  );
   const programmaticLanguages = desired.programmaticLanguages?.filter(
     (language) =>
       registration.supportedWorkspaceProgrammaticLanguages?.includes(language),
   );
+  const supportsWorktreeOwnerScope = desired.worktreeOwnerScope === true &&
+    registration.supportedWorktreeOwnerScope === true &&
+    workspaces.some((workspace) => workspace.workspaceScopes?.includes('git_linked_worktree') &&
+      workspace.operations?.includes('create_worktree'));
   const {
     writeFileModes: _writeFileModes,
     editFileModes: _editFileModes,
     editFileFeatures: _editFileFeatures,
     listFileFeatures: _listFileFeatures,
     commandResultFeatures: _commandResultFeatures,
+    commandFeatures: _commandFeatures,
     programmaticLanguages: _programmaticLanguages,
+    worktreeOwnerScope: _worktreeOwnerScope,
     ...compatibleDesired
   } = desired;
   return {
@@ -446,6 +516,7 @@ function supportedWorkspaceCapabilities(
       ...compatibleDesired,
       operations,
       workspaces,
+      ...(supportsWorktreeOwnerScope ? { worktreeOwnerScope: true } : {}),
       ...(operations.includes('write_file') && writeFileModes?.length
         ? { writeFileModes }
         : {}),
@@ -461,6 +532,9 @@ function supportedWorkspaceCapabilities(
       ...(operations.includes('execute_command') && commandResultFeatures?.length
         ? { commandResultFeatures }
         : {}),
+      ...(operations.includes('execute_command') && commandFeatures?.length
+        ? { commandFeatures }
+        : {}),
       ...(operations.includes('execute_command') &&
       programmaticLanguages?.length
         ? { programmaticLanguages }
@@ -473,6 +547,8 @@ export class BridgeWorkspaceQuarantinedError extends Error {
   constructor(
     message: string,
     public readonly cause?: unknown,
+    /** Only an acknowledgement to Code API failed: the assignment left no durable marker behind. */
+    public readonly acknowledgementOnly = false,
   ) {
     super(message);
     this.name = 'BridgeWorkspaceQuarantinedError';
@@ -500,10 +576,30 @@ export class BridgeWorker {
   private maintenanceOnly = false;
   private mutationGuardArmed = false;
   private readonly quarantinedWorkspaces = new Set<string>();
+  /** Lanes found at startup with only interrupted mutations, awaiting their Code API reset. */
+  private found?: ResumableLane[];
+  /** Reset lanes whose next call gets the notice; their markers stay until it is accepted. */
+  private readonly interrupted = new Map<string, ResumableLane & { delivering?: Promise<void> }>();
+  /** Lane quarantine receipts a stopped run could not deliver, by assignment ID. */
+  private readonly undeliveredQuarantineReceipts = new Map<string, BridgeAssignment>();
+  /** Armed assignments whose processes provably exited, until their markers clear. */
+  private readonly exited = new Set<string>();
+  /** Armed assignments whose settlement was not confirmed; Code API may offer them again. */
+  private readonly unconfirmed = new Set<string>();
+  /** Exited assignments Code API settled through an accepted quarantine receipt, with their lane key, until their markers clear. */
+  private readonly released = new Map<string, string>();
+  /** Lanes with an accepted quarantine receipt, resumed once no assignment runs. */
+  private readonly resumable = new Map<string, { workspaceId: string; worktree?: string }>();
+  private resuming?: Promise<void>;
   private readonly activeWorkspaceAssignments = new Map<
     string,
     { id: string; done: Promise<void> }
   >();
+  private readonly activeAssignmentIds = new Set<string>();
+  /** Local deadline of each executing assignment, by assignment ID. */
+  private readonly leasedDeadlines = new Map<string, number>();
+  private readonly isLiveAssignment = (assignmentId: string): boolean =>
+    this.activeAssignmentIds.has(assignmentId);
   private readonly armedWorkspaces = new Set<string>();
   private negotiatedWorkspaceSlots = 1;
   private concurrentRunning = false;
@@ -601,6 +697,14 @@ export class BridgeWorker {
         'Linked worktree lanes require a durable quarantine resolver and at least two lease slots',
       );
     }
+    if (
+      options.capabilities.workspaceTools?.commandFeatures?.includes('detached') === true &&
+      (options.capabilities.workspaceLeaseSlots ?? 1) < 2
+    ) {
+      throw new BridgeProtocolError(
+        'Detached commands require at least two lease slots',
+      );
+    }
     if ((options.capabilities.workspaceLeaseSlots ?? 1) > 1) {
       if (
         options.capabilities.requiresReadyConfirmation !== true ||
@@ -678,8 +782,9 @@ export class BridgeWorker {
           !this.maintenanceOnly &&
           (this.options.capabilities.workspaceLeaseSlots ?? 1) === 1
         ) {
-          for (const guard of this.options.workspaceQuarantines?.values() ?? [])
-            await guard.assertAvailable();
+          for (const [id, guard] of this.options.workspaceQuarantines ?? [])
+            if (!this.interrupted.has(id) && this.found?.some((lane) => lane.worktree == null && lane.workspaceId === id) !== true)
+              await guard.assertAvailable();
         }
       } catch (error) {
         if (
@@ -829,6 +934,7 @@ export class BridgeWorker {
     if (Number.isFinite(registeredAtMs)) {
       this.serverClockOffsetMs = registeredAtMs - registrationStartedAtMs;
     }
+    const previousTtlMs = this.registrationTtlMs;
     this.registrationTtlMs = registration.leaseTtlMs;
     this.activeCapabilities = this.registrationCapabilities;
     this.settlementErrorCodes = new Set(
@@ -843,6 +949,8 @@ export class BridgeWorker {
     ) {
       await this.confirmReady(registration, signal);
     }
+    const gapMs = registrationStartedAtMs - this.lastRegisteredAtMs;
+    if (this.lastRegisteredAtMs > 0 && gapMs >= previousTtlMs) this.options.onLapse?.({ gapMs });
     this.lastRegisteredAtMs = registrationStartedAtMs;
     if (!this.maintenanceOnly) await this.options.onReady?.();
     return registration;
@@ -907,11 +1015,161 @@ export class BridgeWorker {
     );
   }
 
+  /** Once per worker, before registration: lanes whose only markers are interrupted mutations. */
+  private async findInterrupted(): Promise<void> {
+    if (this.found != null) return;
+    this.found = [];
+    for (const root of this.options.capabilities.workspaceTools?.workspaces ?? []) {
+      const lanes = root.workspaceScopes?.includes('git_linked_worktree') === true
+        ? ((await this.options.linkedWorktreeNames?.(root.id).catch(() => [])) ?? [])
+        : [];
+      for (const worktree of [undefined, ...lanes]) {
+        try {
+          const guard = worktree == null
+            ? this.options.workspaceQuarantines?.get(root.id)
+            : await this.options.linkedWorktreeQuarantineResolver?.(root.id, worktree);
+          const found = await guard?.findInterrupted?.();
+          if (found) this.found.push({ workspaceId: root.id, worktree, ...found });
+        } catch (error) {
+          this.options.onError?.(error);
+        }
+      }
+    }
+  }
+
+  /** Removes each found lane's Code API fence before any lease, as the operator's reset does. */
+  private async resetFound(signal?: AbortSignal): Promise<void> {
+    for (const lane of this.found?.splice(0) ?? []) {
+      let reset = false;
+      for (let attempt = 0; attempt < 3 && !reset && !signal?.aborted; attempt++) {
+        try {
+          if (attempt > 0)
+            await abortableDelay(this.options.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS, signal);
+          await this.resetNativeWorkspace(lane.workspaceId, signal, undefined, lane.worktree, true);
+          reset = true;
+        } catch (error) {
+          this.options.onError?.(error);
+        }
+      }
+      // Fail closed: without a reset the markers and the fence keep the lane quarantined.
+      if (reset) this.interrupted.set(workspaceIsolationKey(lane.workspaceId, undefined, lane.worktree), lane);
+      this.options.onResume?.({ ...lane, ageMs: Date.now() - Date.parse(lane.quarantinedAt), reset });
+    }
+  }
+
+  /** A call conflicting with a resumed lane (itself, parent or child) takes its notice; one at a time. */
+  private async claimInterruption(key: string): Promise<[string, () => void] | undefined> {
+    for (;;) {
+      const entry = [...this.interrupted].find(([lane]) => workspaceIsolationKeysConflict(lane, key));
+      if (entry == null) return undefined;
+      const [found, lane] = entry;
+      if (lane.delivering != null) { await lane.delivering; continue; }
+      let done!: () => void;
+      lane.delivering = new Promise<void>((resolve) => { done = resolve; });
+      return [found, () => { lane.delivering = undefined; done(); }];
+    }
+  }
+
+  /** Rejects the call with the notice and, once Code API accepts it, clears the lane's markers. */
+  private async deliverInterruption(assignment: BridgeAssignment, key: string): Promise<void> {
+    const lane = this.interrupted.get(key)!;
+    let accepted = true;
+    try {
+      await this.rejectUnexecutedAssignment(
+        assignment,
+        `${lane.operation} was interrupted at ${lane.quarantinedAt} ${lane.live ? 'before its result was confirmed' : 'when the worker restarted'}. The workspace may hold partial changes. Check it (for example git status) before continuing, and don't repeat the command blindly.`,
+        'WORKSPACE_INTERRUPTED',
+      );
+    } catch (error) {
+      // Only a failed cleanup receipt follows an accepted settlement; anything else re-sends it.
+      accepted = error instanceof BridgeWorkspaceQuarantinedError;
+      if (!accepted) return this.options.onError?.(error);
+      throw error;
+    } finally {
+      if (accepted) {
+        this.interrupted.delete(key);
+        // A release proof lasts exactly as long as the marker it releases.
+        await lane.clear().then(() => this.forgetReleased(key), (error) => this.options.onError?.(error));
+      }
+    }
+  }
+
+  /**
+   * Resumes a lane quarantined during this run through the startup path: once no assignment
+   * runs (the reset requires it) and only when every marker is one `findInterrupted` releases.
+   */
+  private resumeIdle(signal: AbortSignal): void {
+    if (this.resuming != null || this.resumable.size === 0 || this.activeWorkspaceAssignments.size > 0) return;
+    this.resuming = (async () => {
+      for (const [key, lane] of this.resumable) {
+        let found: Awaited<ReturnType<NonNullable<WorkspaceMutationQuarantine['findInterrupted']>>>;
+        try {
+          const guard = lane.worktree == null
+            ? this.options.workspaceQuarantines?.get(lane.workspaceId)
+            : await this.options.linkedWorktreeQuarantineResolver?.(lane.workspaceId, lane.worktree);
+          found = await guard?.findInterrupted?.((id) => this.released.get(id) === key);
+        } catch (error) {
+          this.options.onError?.(error);
+        }
+        // Any other marker, none, or an unreadable one keeps the lane quarantined until a restart, an operator, or
+        // another accepted receipt (a marker whose receipt is still pending) makes it resumable again.
+        if (found == null) {
+          // A receipt accepted during the scan queued a new entry for the lane: it stays for the next idle check.
+          if (this.resumable.get(key) === lane) this.resumable.delete(key);
+          continue;
+        }
+        let done!: () => void;
+        // Closed until the reset settles: a call that conflicts with the lane waits for its notice.
+        const entry: ResumableLane & { delivering?: Promise<void> } = {
+          ...lane, ...found, live: true, delivering: new Promise<void>((resolve) => { done = resolve; }),
+        };
+        this.interrupted.set(key, entry);
+        try {
+          await this.resetNativeWorkspace(lane.workspaceId, signal, undefined, lane.worktree, true);
+          if (this.resumable.get(key) === lane) this.resumable.delete(key);
+          const ageMs = Date.now() - Date.parse(found.quarantinedAt);
+          this.options.onResume?.({ ...lane, operation: found.operation, quarantinedAt: found.quarantinedAt, ageMs, reset: true, live: true });
+        } catch (error) {
+          // Busy or unreachable: markers and fence stay, and a later idle lease cycle retries.
+          this.interrupted.delete(key);
+          this.options.onError?.(error);
+        } finally {
+          entry.delivering = undefined;
+          done();
+        }
+      }
+    })().catch((error) => this.options.onError?.(error)).finally(() => {
+      this.resuming = undefined;
+    });
+  }
+
+  private forgetReleased(key: string): void {
+    for (const [id, owner] of this.released) if (owner === key) this.released.delete(id);
+  }
+
+  /**
+   * True after a refusal that a registration lapsed since the request was sent (a host stall
+   * past its TTL) explains, once the worker is registered again: ask once more, and that answer
+   * is final. An older Code API reads a lapsed registration as a replaced worker.
+   */
+  private async renewedAfterLapse(sentAtRegistrationMs: number, signal?: AbortSignal): Promise<boolean> {
+    if (sentAtRegistrationMs === 0 || Date.now() - sentAtRegistrationMs < this.registrationTtlMs) return false;
+    try {
+      if (this.lastRegisteredAtMs <= sentAtRegistrationMs) await this.registerWithPolicy(signal, true);
+      return true;
+    } catch (error) {
+      this.options.onError?.(error);
+      return false;
+    }
+  }
+
+  /** `verified`: the caller has classified every local marker as releasable and keeps them. */
   async resetNativeWorkspace(
     workspaceId: string,
     signal?: AbortSignal,
     workspaceInstanceId?: string,
     worktree?: string,
+    verified = false,
   ): Promise<void> {
     const workspace = this.options.capabilities.workspaceTools?.workspaces.find(
       (root) => root.id === workspaceId,
@@ -951,7 +1209,7 @@ export class BridgeWorker {
     }
     // The operator must have inspected/restored the root and cleared its
     // machine-local guard before the remote fence can be removed.
-    await guard.assertAvailable();
+    if (!verified) await guard.assertAvailable();
     await this.timedRequest(
       `${this.codeApiUrl}${bridgeWorkerPath(
         this.options.workerId,
@@ -969,9 +1227,11 @@ export class BridgeWorker {
     this.quarantinedWorkspaces.delete(key);
   }
 
+  /** `drain` ends only the long poll; an assignment it returned is still acknowledged. */
   async lease(
     signal?: AbortSignal,
     workspaceLeaseSlot?: number,
+    drain?: AbortSignal,
   ): Promise<BridgeAssignment | undefined> {
     if (
       workspaceLeaseSlot !== undefined &&
@@ -990,10 +1250,11 @@ export class BridgeWorker {
     );
     const leaseController = new AbortController();
     const abortLease = (): void => leaseController.abort();
-    if (signal?.aborted) {
+    if (signal?.aborted || drain?.aborted) {
       abortLease();
     } else {
       signal?.addEventListener('abort', abortLease, { once: true });
+      drain?.addEventListener('abort', abortLease, { once: true });
     }
     const timeout = setTimeout(
       abortLease,
@@ -1020,6 +1281,7 @@ export class BridgeWorker {
     } finally {
       clearTimeout(timeout);
       signal?.removeEventListener('abort', abortLease);
+      drain?.removeEventListener('abort', abortLease);
     }
     if (
       response.assignment != null &&
@@ -1111,21 +1373,27 @@ export class BridgeWorker {
     };
   }
 
-  async run(signal?: AbortSignal): Promise<void> {
+  /**
+   * `drain` stops leasing: work already leased still runs and settles under `signal`,
+   * then the run returns. Aborting `signal` stops everything, as before.
+   */
+  async run(signal?: AbortSignal, drain?: AbortSignal): Promise<void> {
     if (this.maintenanceOnly)
       throw new BridgeProtocolError(
         'Maintenance workers cannot execute assignments',
       );
     let reconnectAttempt = 0;
-    while (!signal?.aborted) {
+    while (!signal?.aborted && !drain?.aborted) {
       try {
         await this.refreshCredential(signal);
+        await this.findInterrupted();
         await this.register(signal);
+        await this.resetFound(signal);
         if (this.negotiatedWorkspaceSlots > 1) {
-          await this.runConcurrent(signal);
+          await this.runConcurrent(signal, drain);
           return;
         }
-        const assignment = await this.lease(signal);
+        const assignment = await this.lease(signal, undefined, drain);
         reconnectAttempt = 0;
         if (!assignment) continue;
         await this.executeAndSettle(assignment, signal);
@@ -1143,6 +1411,7 @@ export class BridgeWorker {
         ) {
           throw error;
         }
+        if (drain?.aborted) return;
         this.options.onError?.(error);
         const delay = reconnectDelayMs(
           reconnectAttempt,
@@ -1156,7 +1425,7 @@ export class BridgeWorker {
     }
   }
 
-  private async runConcurrent(signal?: AbortSignal): Promise<void> {
+  private async runConcurrent(signal?: AbortSignal, drain?: AbortSignal): Promise<void> {
     const controller = new AbortController();
     const abort = (): void => controller.abort(signal?.reason);
     signal?.addEventListener('abort', abort, { once: true });
@@ -1167,13 +1436,24 @@ export class BridgeWorker {
       controller.abort(error);
     };
     this.concurrentRunning = true;
-    const heartbeat = this.maintainRegistration(controller.signal).catch(fail);
+    const heartbeat = this.maintainRegistration(
+      controller.signal,
+      CONCURRENT_HEARTBEAT_RETRIES,
+    ).catch(fail);
+    // Code API offers only unsettled work again, so nothing else re-sends these receipts.
+    for (const pending of [...this.undeliveredQuarantineReceipts.values()]) {
+      if (controller.signal.aborted) break;
+      await this.deliverQuarantineReceipt(pending, controller.signal).catch(
+        (error) => this.options.onError?.(error),
+      );
+    }
     const lane = async (slot?: number): Promise<void> => {
       let retries = 0;
-      while (!controller.signal.aborted) {
+      while (!controller.signal.aborted && !drain?.aborted) {
         let assignment: BridgeAssignment | undefined;
+        this.resumeIdle(controller.signal);
         try {
-          assignment = await this.lease(controller.signal, slot);
+          assignment = await this.lease(controller.signal, slot, drain);
           retries = 0;
           if (assignment == null) continue;
           await this.executeAndSettle(assignment, controller.signal);
@@ -1184,12 +1464,15 @@ export class BridgeWorker {
           ) {
             // The durable local guard is retained. A distinct receipt tells
             // Code API to release this slot without declaring the root clean.
+            // A stopping run still delivers it: the lane's fence outlives this run.
+            this.options.onQuarantine?.({
+              workspaceId: this.assignmentBaseWorkspaceId(assignment),
+              worktree: this.assignmentWorktree(assignment),
+              assignmentId: assignment.assignmentId,
+              error,
+            });
             try {
-              await this.reportWorkspaceOwnership(
-                assignment,
-                'quarantine',
-                controller.signal,
-              );
+              await this.deliverQuarantineReceipt(assignment);
               this.options.onError?.(error);
               continue;
             } catch (quarantineError) {
@@ -1211,8 +1494,9 @@ export class BridgeWorker {
             }
           }
           if (controller.signal.aborted) return;
+          // A slot's failed assignment stays in its slot; a revoked or fenced worker, or the legacy lane, stops them all.
           if (
-            assignment != null ||
+            (assignment != null && slot === undefined) ||
             (error instanceof BridgeProtocolError &&
               (error.status === 401 ||
                 error.status === 403 ||
@@ -1222,6 +1506,7 @@ export class BridgeWorker {
             fail(error);
             return;
           }
+          if (drain?.aborted) return;
           this.options.onError?.(error);
           await abortableDelay(
             reconnectDelayMs(
@@ -1443,7 +1728,12 @@ export class BridgeWorker {
     assignment: BridgeAssignment,
     signal?: AbortSignal,
   ): Promise<void> {
-    const root = this.assignmentWorkspaceId(assignment);
+    const worktree = this.assignmentWorkspaceId(assignment);
+    const detached = worktree != null && this.assignmentDetached(assignment);
+    /** A detached command occupies only itself: it neither waits for its worktree nor holds it. */
+    const root = detached
+      ? workspaceDetachedCommandKey(assignment.assignmentId)
+      : worktree;
     const waitingAt = Date.now();
     for (
       let active = root == null ? undefined : this.conflictingActiveAssignment(root);
@@ -1487,13 +1777,18 @@ export class BridgeWorker {
       }
     }
     let release!: () => void;
-    if (root != null)
+    if (root != null) {
       this.activeWorkspaceAssignments.set(root, {
         id: assignment.assignmentId,
         done: new Promise<void>((resolve) => {
           release = resolve;
         }),
       });
+      this.activeAssignmentIds.add(assignment.assignmentId);
+    }
+    // Code API offers an assignment again until a settlement commits: never run it twice.
+    const replayed = this.unconfirmed.delete(assignment.assignmentId);
+    const noticed = worktree == null || replayed ? undefined : await this.claimInterruption(worktree);
     const adjusted =
       assignment.remainingMs === undefined
         ? assignment
@@ -1504,21 +1799,45 @@ export class BridgeWorker {
               assignment.remainingMs - (Date.now() - waitingAt),
             ),
           };
+    this.leasedDeadlines.set(
+      assignment.assignmentId,
+      Date.now() + this.assignmentRemainingMs(adjusted),
+    );
     try {
-      await this.executeOwned(adjusted, signal);
+      if (replayed) throw new BridgeWorkspaceQuarantinedError('Workspace requires inspection: this call already ran without a confirmed result');
+      if (noticed) await this.deliverInterruption(adjusted, noticed[0]).finally(noticed[1]);
+      else await this.executeOwned(adjusted, signal);
     } catch (error) {
-      if (root != null && error instanceof BridgeWorkspaceQuarantinedError) {
+      if (
+        worktree != null &&
+        error instanceof BridgeWorkspaceQuarantinedError &&
+        !(detached && error.acknowledgementOnly)
+      ) {
         // A failed unlink/fsync may have removed the durable marker already.
         // Fence locally before releasing the handoff to the next root assignment.
-        this.quarantinedWorkspaces.add(root);
+        // A detached command fences the worktree it ran in, which it never occupied.
+        this.quarantinedWorkspaces.add(worktree);
       }
       throw error;
     } finally {
+      this.leasedDeadlines.delete(assignment.assignmentId);
       if (root != null) {
         this.activeWorkspaceAssignments.delete(root);
+        this.activeAssignmentIds.delete(assignment.assignmentId);
         release();
       }
     }
+  }
+
+  /** Time until every leased assignment's own deadline and its settlement retry window have passed. */
+  drainRemainingMs(): number {
+    if (this.leasedDeadlines.size === 0) return 0;
+    const latest = Math.max(...this.leasedDeadlines.values());
+    const settle = Math.max(
+      0,
+      this.options.rejectionAckGraceMs ?? REJECTION_ACK_GRACE_MS,
+    );
+    return Math.max(0, latest + settle - Date.now());
   }
 
   /** An active assignment on the same key, the key's parent checkout, or a lane beneath it. */
@@ -1548,7 +1867,9 @@ export class BridgeWorker {
         throw new Error('Parent workspace requires an explicit quarantine reset');
       }
       if (workspaceId != null && parent === workspaceId) {
-        await this.options.workspaceQuarantines?.get(workspaceId)?.assertAvailable();
+        await this.options.workspaceQuarantines
+          ?.get(workspaceId)
+          ?.assertAvailable(this.isLiveAssignment);
       }
       return;
     }
@@ -1561,7 +1882,9 @@ export class BridgeWorker {
     }
     const names = (await this.options.linkedWorktreeNames?.(workspaceId)) ?? [];
     await Promise.all(
-      names.map(async (name) => (await resolveLaneGuard(workspaceId, name)).assertAvailable()),
+      names.map(async (name) =>
+        (await resolveLaneGuard(workspaceId, name)).assertAvailable(this.isLiveAssignment),
+      ),
     );
   }
 
@@ -1599,6 +1922,15 @@ export class BridgeWorker {
       workspaceId,
       instanceId,
       this.assignmentWorktree(assignment),
+    );
+  }
+
+  private assignmentDetached(assignment: BridgeAssignment): boolean {
+    return (
+      assignment.executionKind === 'workspace_tool' &&
+      isWorkspaceToolRequest(assignment.request) &&
+      assignment.request.operation === 'execute_command' &&
+      assignment.request.detached === true
     );
   }
 
@@ -1663,6 +1995,10 @@ export class BridgeWorker {
       unresolvedGuard instanceof Promise
         ? await unresolvedGuard
         : unresolvedGuard;
+    const detached = this.assignmentDetached(assignment);
+    /** A detached command arms its own marker, never the one its worktree's mutations use. */
+    const mutationGuard = detached ? guard?.detached : guard;
+    let armedWorkspace: string | undefined;
     if (signal?.aborted === true) {
       throw signal.reason instanceof Error
         ? signal.reason
@@ -1752,6 +2088,7 @@ export class BridgeWorker {
       | undefined;
     let sandboxRejectedExecution = false;
     let sandboxStarted = false;
+    let commandNotStarted = false;
     let workspaceMutationArmed = false;
     let workspaceMutationApplied = false;
     let runtimeLease: RuntimeLease | undefined;
@@ -1766,6 +2103,8 @@ export class BridgeWorker {
         executionController.abort();
       });
       let payload: object = {};
+      /** Sent beside the result, where a Code API replica that predates the field ignores it. */
+      let resources: WorkspaceCommandResources | undefined;
       if (assignment.executionKind === 'workspace_tool') {
         if (this.options.workspaceTools == null) {
           throw new BridgeProtocolError(
@@ -1786,7 +2125,7 @@ export class BridgeWorker {
             this.options.workspaceQuarantineResolver != null ||
             this.options.linkedWorktreeQuarantineResolver != null
           ) {
-            await guard?.assertAvailable();
+            await guard?.assertAvailable(this.isLiveAssignment);
             await this.assertLaneFamilyAvailable(workspaceKey, assignment);
           }
         } catch (error) {
@@ -1887,15 +2226,28 @@ export class BridgeWorker {
             'Workspace listing feature is not advertised',
           );
         }
+        if (detached && !advertised.commandFeatures?.includes('detached')) {
+          throw new BridgeProtocolError(
+            'Workspace command feature is not advertised',
+          );
+        }
+        if (detached && mutationGuard == null) {
+          throw new BridgeProtocolError(
+            'Detached commands require a per-command durable guard',
+          );
+        }
         const isMutation = isWorkspaceMutationOperation(
           workspaceRequest.operation,
         );
         if (isMutation) {
           this.mutationGuardArmed = true;
           try {
-            this.armedWorkspaces.add(workspaceKey);
-            await guard!.arm(
-              `Workspace mutation ${workspaceRequest.operation} is pending settlement`,
+            armedWorkspace = detached
+              ? workspaceDetachedCommandKey(assignment.assignmentId)
+              : workspaceKey;
+            this.armedWorkspaces.add(armedWorkspace);
+            await mutationGuard!.arm(
+              pendingMutationReason(workspaceRequest.operation),
               assignment.assignmentId,
             );
             workspaceMutationArmed = true;
@@ -1907,10 +2259,31 @@ export class BridgeWorker {
             );
           }
         }
+        // The native executor's timeout starts after worker-side setup. Never
+        // give it the time already spent delivering or preparing the assignment.
+        const commandBudgetMs = localDeadlineAtMs - Date.now() -
+          (assignment.commandSettlementReserveMs ?? 0);
+        if (workspaceRequest.operation === 'execute_command' && assignment.commandSettlementReserveMs != null && commandBudgetMs < 1) {
+          commandNotStarted = true;
+          throw new WorkspaceToolError('Insufficient time to start workspace command safely', 'COMMAND_TIMEOUT');
+        }
+        const executionRequest = workspaceRequest.operation === 'execute_command' && assignment.commandSettlementReserveMs != null
+          ? { ...workspaceRequest, timeoutMs: Math.min(
+              workspaceRequest.timeoutMs ?? BRIDGE_WORKSPACE_COMMAND_DEFAULT_TIMEOUT_MS,
+              commandBudgetMs,
+            ) }
+          : workspaceRequest;
         payload = await this.options.workspaceTools.execute(
-          workspaceRequest,
+          executionRequest,
           executionController.signal,
-          { deadlineAtMs: localDeadlineAtMs },
+          { deadlineAtMs: localDeadlineAtMs,
+            ...(workspaceRequest.operation === 'create_worktree' && advertised.worktreeOwnerScope === true &&
+              typeof assignment.worktreeOwnerScope === 'string' && /^[a-f0-9]{64}$/.test(assignment.worktreeOwnerScope)
+              ? { worktreeOwnerScope: assignment.worktreeOwnerScope } : {}),
+            ...(assignment.commandSettlementReserveMs == null ? {} : {
+              commandDeadlineAtMs: localDeadlineAtMs - assignment.commandSettlementReserveMs,
+            }),
+          },
         );
         if (
           workspaceRequest.operation === 'list_files' &&
@@ -1929,12 +2302,23 @@ export class BridgeWorker {
           const { laneGit: _laneGit, ...compatiblePayload } = payload;
           payload = compatiblePayload;
         }
+        if (workspaceRequest.operation === 'execute_command' && 'resources' in payload) {
+          const { resources: measured, ...compatiblePayload } = payload;
+          payload = compatiblePayload;
+          if (
+            advertised.commandResultFeatures?.includes('resources') &&
+            isWorkspaceCommandResources(measured)
+          ) {
+            resources = measured;
+          }
+        }
         workspaceMutationApplied = isMutation;
         if (isMutation && !isWorkspaceToolResult(workspaceRequest, payload)) {
           throw new BridgeProtocolError(
             'Workspace mutation executor returned an invalid result',
           );
         }
+        if (workspaceMutationArmed) this.exited.add(assignment.assignmentId);
         if (executionController.signal.aborted) {
           throw (
             executionController.signal.reason ??
@@ -1967,7 +2351,7 @@ export class BridgeWorker {
             this.options.workspaceQuarantineResolver != null ||
             this.options.linkedWorktreeQuarantineResolver != null
           ) {
-            await guard?.assertAvailable();
+            await guard?.assertAvailable(this.isLiveAssignment);
             await this.assertLaneFamilyAvailable(workspaceKey, assignment);
           }
         } catch (error) {
@@ -2009,7 +2393,8 @@ export class BridgeWorker {
         }
         this.mutationGuardArmed = true;
         try {
-          this.armedWorkspaces.add(workspaceKey);
+          armedWorkspace = workspaceKey;
+          this.armedWorkspaces.add(armedWorkspace);
           await guard!.arm(
             'Workspace programmatic execution is pending settlement',
             assignment.assignmentId,
@@ -2027,6 +2412,7 @@ export class BridgeWorker {
           assignment.request,
           executionController.signal,
         );
+        this.exited.add(assignment.assignmentId);
         workspaceMutationApplied = true;
         if (executionController.signal.aborted) {
           throw (
@@ -2116,8 +2502,10 @@ export class BridgeWorker {
         incarnationId: this.incarnationId,
         status: 'fulfilled',
         result: payload,
+        ...(resources === undefined ? {} : { resources }),
       };
     } catch (error) {
+      let commandFailure: BridgeCommandFailure | undefined;
       if (
         error instanceof WorkspaceToolError &&
         error.code === 'COMMAND_UNAVAILABLE' &&
@@ -2127,6 +2515,7 @@ export class BridgeWorker {
             assignment.request.operation === 'execute_command'))
       ) {
         try {
+          commandFailure = readBridgeCommandFailure(error.commandDiagnostic);
           const event = commandFailureEvent(error.commandDiagnostic, {
             assignmentId: assignment.assignmentId,
             workerId: this.options.workerId,
@@ -2164,9 +2553,13 @@ export class BridgeWorker {
         this.options.workspaceProgrammatic?.mutationFailuresAreAtomic ===
           true &&
         !error.requiresQuarantine;
+      // An atomic executor's failure without quarantine confirms that its process terminated.
+      if (workspaceMutationArmed && (knownAtomicWorkspaceToolFailure || knownAtomicProgrammaticFailure))
+        this.exited.add(assignment.assignmentId);
       if (
         workspaceMutationApplied ||
         (workspaceMutationArmed &&
+          !commandNotStarted &&
           !knownAtomicWorkspaceToolFailure &&
           !knownAtomicProgrammaticFailure)
       ) {
@@ -2199,6 +2592,7 @@ export class BridgeWorker {
             ? error.message
             : 'Sandbox execution failed'
         ).slice(0, MAX_SETTLEMENT_ERROR_LENGTH),
+        ...(commandFailure != null ? { commandFailure } : {}),
       };
     }
 
@@ -2260,7 +2654,7 @@ export class BridgeWorker {
         const recoveryHeartbeatController = new AbortController();
         const recoveryHeartbeat = this.maintainRegistration(
           recoveryHeartbeatController.signal,
-          true,
+          Number.POSITIVE_INFINITY,
         ).catch(() => undefined);
         const rejectionAckGraceMs = Math.max(
           0,
@@ -2297,12 +2691,12 @@ export class BridgeWorker {
       if (workspaceMutationArmed) {
         try {
           if (assignment.workspaceLeaseSlot === undefined) {
-            await guard!.clear(assignment.assignmentId);
+            await mutationGuard!.clear(assignment.assignmentId);
           } else {
             let timer!: ReturnType<typeof setTimeout>;
             try {
               await Promise.race([
-                guard!.clear(assignment.assignmentId),
+                mutationGuard!.clear(assignment.assignmentId),
                 new Promise<never>((_resolve, reject) => {
                   timer = setTimeout(
                     () =>
@@ -2321,9 +2715,9 @@ export class BridgeWorker {
               clearTimeout(timer);
             }
           }
-          const workspaceId = this.assignmentWorkspaceId(assignment);
-          if (workspaceId != null) this.armedWorkspaces.delete(workspaceId);
+          if (armedWorkspace != null) this.armedWorkspaces.delete(armedWorkspace);
           this.mutationGuardArmed = false;
+          this.exited.delete(assignment.assignmentId);
         } catch (error) {
           throw new BridgeWorkspaceQuarantinedError(
             'Workspace mutation settled, but durable quarantine could not be cleared',
@@ -2333,18 +2727,21 @@ export class BridgeWorker {
       }
       if (assignment.workspaceLeaseSlot !== undefined) {
         try {
-          await this.reportWorkspaceOwnership(
-            assignment,
-            'workspace-cleanup',
-            signal,
-          );
+          // The settlement has committed, so a stopping run must still release the lane's fence.
+          await this.reportWorkspaceOwnership(assignment, 'workspace-cleanup');
         } catch (error) {
           throw new BridgeWorkspaceQuarantinedError(
             'Workspace cleanup acknowledgement could not be confirmed',
             error,
+            true,
           );
         }
       }
+    } catch (error) {
+      // Its marker stays and Code API may offer it again: that lease quarantines instead.
+      if (workspaceMutationArmed && !(error instanceof BridgeWorkspaceQuarantinedError))
+        this.unconfirmed.add(assignment.assignmentId);
+      throw error;
     } finally {
       heartbeatController.abort();
       try {
@@ -2356,6 +2753,44 @@ export class BridgeWorker {
     }
   }
 
+  /** Deliver a lane quarantine receipt, keeping it for the next run while delivery is uncertain. */
+  private async deliverQuarantineReceipt(
+    assignment: BridgeAssignment,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    try {
+      const durable = !this.assignmentDetached(assignment) && await (async () => {
+        try { return await (await this.workspaceGuard(assignment))?.hasMarker?.(assignment.assignmentId) === true; }
+        catch { return false; }
+      })();
+      await this.reportWorkspaceOwnership(assignment, 'quarantine', signal);
+      this.undeliveredQuarantineReceipts.delete(assignment.assignmentId);
+      const workspace = this.assignmentWorkspaceId(assignment);
+      const workspaceId = this.assignmentBaseWorkspaceId(assignment);
+      // Redis now owns scheduling exclusion for this exact fenced workspace.
+      // Keep the on-disk integrity guard, but do not retain a second, unresettable
+      // in-memory fence after an authenticated operator clears the remote one.
+      // Detached receipts only fence the detached command, not its worktree.
+      if (durable && workspace != null) this.quarantinedWorkspaces.delete(workspace);
+      // Code API holds a terminal outcome for this exact assignment now, so an exited one's marker may be released.
+      if (workspace != null && workspaceId != null && this.assignmentWorkspaceInstanceId(assignment) == null) {
+        if (this.exited.delete(assignment.assignmentId)) this.released.set(assignment.assignmentId, workspace);
+        this.resumable.set(workspace, { workspaceId, worktree: this.assignmentWorktree(assignment) });
+      }
+    } catch (error) {
+      const refused =
+        error instanceof BridgeProtocolError &&
+        error.status != null &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        error.status !== 408 &&
+        error.status !== 429;
+      if (refused) this.undeliveredQuarantineReceipts.delete(assignment.assignmentId);
+      else this.undeliveredQuarantineReceipts.set(assignment.assignmentId, assignment);
+      throw error;
+    }
+  }
+
   private async reportWorkspaceOwnership(
     assignment: BridgeAssignment,
     operation: 'quarantine' | 'workspace-cleanup',
@@ -2363,6 +2798,7 @@ export class BridgeWorker {
   ): Promise<void> {
     let failure: unknown;
     for (let attempt = 0; attempt < 3 && !signal?.aborted; attempt++) {
+      const sentAtRegistrationMs = this.lastRegisteredAtMs;
       try {
         await this.timedRequest(
           this.assignmentUrl(assignment, operation),
@@ -2391,8 +2827,10 @@ export class BridgeWorker {
           error.status < 500 &&
           error.status !== 408 &&
           error.status !== 429
-        )
+        ) {
+          if (error.code === 'ASSIGNMENT_FENCED' && await this.renewedAfterLapse(sentAtRegistrationMs, signal)) continue;
           throw error;
+        }
         await abortableDelay(100 * (attempt + 1), signal);
       }
     }
@@ -2471,7 +2909,11 @@ export class BridgeWorker {
           unresolvedGuard instanceof Promise
             ? await unresolvedGuard
             : unresolvedGuard;
-        await guard?.quarantine(message, cause, assignment?.assignmentId);
+        const mutationGuard =
+          assignment != null && this.assignmentDetached(assignment)
+            ? guard?.detached
+            : guard;
+        await mutationGuard?.quarantine(message, cause, assignment?.assignmentId);
         return new BridgeWorkspaceQuarantinedError(message, cause);
       } catch (error) {
         return new BridgeWorkspaceQuarantinedError(
@@ -2497,8 +2939,9 @@ export class BridgeWorker {
 
   private async maintainRegistration(
     signal: AbortSignal,
-    retryTransient = false,
+    transientRetries = 0,
   ): Promise<void> {
+    let failures = 0;
     while (!signal.aborted) {
       const heartbeatIntervalMs = Math.max(
         MIN_REGISTRATION_HEARTBEAT_MS,
@@ -2515,6 +2958,7 @@ export class BridgeWorker {
           signal,
           this.mutationGuardArmed || this.armedWorkspaces.size > 0,
         );
+        failures = 0;
       } catch (error) {
         const terminal =
           error instanceof BridgeProtocolError &&
@@ -2522,7 +2966,9 @@ export class BridgeWorker {
             error.status === 403 ||
             error.code === 'WORKER_FENCED' ||
             error.code === 'WORKER_QUARANTINED');
-        if (!retryTransient || terminal || signal.aborted) throw error;
+        if (failures >= transientRetries || terminal || signal.aborted)
+          throw error;
+        failures += 1;
         await this.delay(REGISTRATION_RETRY_DELAY_MS, signal);
       }
     }
@@ -2531,11 +2977,12 @@ export class BridgeWorker {
   private async rejectUnexecutedAssignment(
     assignment: BridgeAssignment,
     error: string,
+    errorCode?: WorkspaceToolErrorCode,
   ): Promise<void> {
     const heartbeatController = new AbortController();
     const heartbeat = this.maintainRegistration(
       heartbeatController.signal,
-      true,
+      Number.POSITIVE_INFINITY,
     ).catch(() => undefined);
     try {
       await this.settleWithRetry(
@@ -2547,6 +2994,7 @@ export class BridgeWorker {
           incarnationId: this.incarnationId,
           status: 'rejected',
           error,
+          ...(errorCode == null ? {} : { errorCode: this.settlementErrorCode(errorCode) }),
         },
         Date.now() +
           Math.max(
@@ -2561,6 +3009,7 @@ export class BridgeWorker {
           throw new BridgeWorkspaceQuarantinedError(
             'Unexecuted workspace cleanup acknowledgement could not be confirmed',
             error,
+            true,
           );
         }
       }
@@ -2622,6 +3071,7 @@ export class BridgeWorker {
     let lastError: unknown;
     try {
       while (!settlementController.signal.aborted) {
+        const sentAtRegistrationMs = this.lastRegisteredAtMs;
         try {
           await this.request<BridgeSettlementResponse>(
             this.assignmentUrl(assignment, 'settle'),
@@ -2653,6 +3103,11 @@ export class BridgeWorker {
             error.status !== 408 &&
             error.status !== 429
           ) {
+            if (
+              error.code === 'ASSIGNMENT_FENCED' &&
+              await this.renewedAfterLapse(sentAtRegistrationMs, settlementController.signal)
+            )
+              continue;
             if (
               (assignment.runtimeSessionId != null ||
                 fulfilledWorkspaceMutation) &&
@@ -2703,24 +3158,28 @@ export class BridgeWorker {
     executionController: AbortController,
     signal: AbortSignal,
   ): Promise<void> {
-    while (!signal.aborted && !executionController.signal.aborted) {
-      try {
-        await this.delay(
-          Math.max(
-            1,
-            this.options.cancellationPollIntervalMs ??
-              DEFAULT_CANCELLATION_POLL_INTERVAL_MS,
-          ),
-          signal,
-        );
-      } catch (error) {
+    /** A cancellation a lapsed registration may explain stays pending through one more poll, even once the command finished. */
+    let confirming = false;
+    while (!executionController.signal.aborted && (confirming || !signal.aborted)) {
+      if (!confirming) {
+        try {
+          await this.delay(
+            Math.max(
+              1,
+              this.options.cancellationPollIntervalMs ??
+                DEFAULT_CANCELLATION_POLL_INTERVAL_MS,
+            ),
+            signal,
+          );
+        } catch (error) {
+          if (signal.aborted || executionController.signal.aborted) return;
+          throw error;
+        }
         if (signal.aborted || executionController.signal.aborted) return;
-        throw error;
       }
-      if (signal.aborted || executionController.signal.aborted) return;
       const pollController = new AbortController();
       const abortPoll = (): void => pollController.abort();
-      signal.addEventListener('abort', abortPoll, { once: true });
+      if (!confirming) signal.addEventListener('abort', abortPoll, { once: true });
       executionController.signal.addEventListener('abort', abortPoll, {
         once: true,
       });
@@ -2732,6 +3191,7 @@ export class BridgeWorker {
             DEFAULT_CANCELLATION_TRANSPORT_TIMEOUT_MS,
         ),
       );
+      const sentAtRegistrationMs = this.lastRegisteredAtMs;
       try {
         const response = await this.request<{ cancelled: boolean }>(
           this.assignmentUrl(assignment, 'cancellation'),
@@ -2751,11 +3211,17 @@ export class BridgeWorker {
           },
         );
         if (response.cancelled) {
+          if (!confirming && (await this.renewedAfterLapse(sentAtRegistrationMs, executionController.signal))) {
+            confirming = true;
+            continue;
+          }
           executionController.abort();
           return;
         }
+        confirming = false;
       } catch (error) {
-        if (error instanceof BridgeProtocolError && error.status === 404) {
+        // A cancellation the confirmation poll could not overturn stands.
+        if (confirming || (error instanceof BridgeProtocolError && error.status === 404)) {
           executionController.abort();
           return;
         }
