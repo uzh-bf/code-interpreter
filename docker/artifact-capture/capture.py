@@ -17,10 +17,14 @@ from PIL import Image
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--local-emulation", action="store_true")
+    parser.add_argument(
+        "--bundle", action="store_true", help="read artifact-build output"
+    )
     args = parser.parse_args()
-    source = sys.stdin.buffer.read(100001)
-    if not 0 < len(source) <= 100000:
-        parser.error("expected 1 to 100000 bytes of HTML")
+    limit = 10_000_000 if args.bundle else 100_000
+    source = sys.stdin.buffer.read(limit + 1)
+    if not 0 < len(source) <= limit:
+        parser.error(f"expected 1 to {limit} bytes")
     arch = platform.machine()
     machine, console = {"aarch64": ("virt", "ttyAMA0"), "x86_64": ("q35", "ttyS0")}[
         arch
@@ -29,7 +33,9 @@ def main():
     cpu = "max" if args.local_emulation else "host"
     timeout = 120 if args.local_emulation else 20
     with tempfile.TemporaryDirectory() as scratch:
-        payload = f"{len(source):06d}".encode("ascii") + source
+        # Only the disposable guest parses the bundle. The host handles opaque bytes.
+        header = f"{'B' if args.bundle else 'H'}{len(source):08d}".encode("ascii")
+        payload = header + source
         source_path = os.path.join(scratch, "source.raw")
         with open(source_path, "wb") as stream:
             stream.write(payload.ljust((len(payload) + 511) // 512 * 512, b"\0"))

@@ -11,10 +11,19 @@ if [ "$$" -eq 1 ]; then
         [ "$(cat /sys/block/vda/ro)" = 1 ] && [ "$(cat /sys/block/vdb/ro)" = 1 ] &&
         ! grep -zq '^CAPTURE_TEST_CANARY=' /proc/1/environ; then
         echo "CAPTURE-READY $(cut -d' ' -f1 /proc/uptime)"
-        size=$(head -c 6 /dev/vdb)
+        header=$(head -c 9 /dev/vdb)
+        case "$header" in
+            H*) mode=html; limit=100000 ;;
+            B*) mode=bundle; limit=10000000; /bin/busybox ip link set lo up ;;
+            *) exit 1 ;;
+        esac
+        size=${header#?}
         case "$size" in *[!0-9]*|'') exit 1 ;; esac
-        [ "$size" -gt 0 ] && [ "$size" -le 100000 ]
-        dd if=/dev/vdb bs=64K iflag=skip_bytes,count_bytes skip=6 count="$size" status=none > /tmp/source
+        [ "${#size}" -eq 8 ]
+        [ "$size" -gt 0 ]
+        [ "$size" -le "$limit" ]
+        dd if=/dev/vdb bs=64K iflag=skip_bytes,count_bytes skip=9 count="$size" status=none > /tmp/source
+        [ "$(wc -c < /tmp/source)" -eq "$size" ]
         chmod 0444 /tmp/source
         echo "CAPTURE-INPUT $(cut -d' ' -f1 /proc/uptime)"
         # V8 on x86 reserves a sparse code range larger than the guest's commit
@@ -22,7 +31,7 @@ if [ "$$" -eq 1 ]; then
         echo 1 > /proc/sys/vm/overcommit_memory
         if setpriv --reuid=nobody --regid=nogroup --clear-groups --no-new-privs \
             /usr/bin/env -i HOME=/tmp PATH=/usr/bin:/bin LANG=C.UTF-8 \
-            /usr/local/bin/artifact-capture >/dev/null 2>&1; then
+            /usr/local/bin/artifact-capture "$mode" >/dev/null 2>&1; then
             echo "CAPTURE-RENDERED $(cut -d' ' -f1 /proc/uptime)"
             size=$(wc -c < /tmp/capture.webp)
             if [ "$size" -gt 0 ] && [ "$size" -le 1048576 ]; then
@@ -43,13 +52,19 @@ fi
 [ ! -S /var/run/docker.sock ]
 [ -z "${CAPTURE_TEST_CANARY+x}" ]
 umask 077
-{
-    printf '%s' '<!doctype html><style>*{margin:0;border:0}iframe{width:100vw;height:100vh}</style><iframe sandbox="allow-scripts" src="data:text/html;charset=utf-8;base64,'
-    base64 -w0 /tmp/source
-    printf '%s' '"></iframe>'
-} > /tmp/frame.html
-/usr/bin/chromium-headless-shell --no-sandbox --disable-gpu --disable-dev-shm-usage \
+mode=$1
+set -- /usr/bin/chromium-headless-shell --no-sandbox --disable-gpu --disable-dev-shm-usage \
     --disable-software-rasterizer --no-first-run --disable-background-networking --hide-scrollbars --user-data-dir=/tmp/profile \
     --window-size=840,720 --virtual-time-budget=1500 \
-    --screenshot=/tmp/capture.png file:///tmp/frame.html
+    --screenshot=/tmp/capture.png
+if [ "$mode" = bundle ]; then
+    /usr/bin/python3 -I /usr/local/lib/artifact-bundle.py "$@"
+else
+    {
+        printf '%s' '<!doctype html><style>*{margin:0;border:0}iframe{width:100vw;height:100vh}</style><iframe sandbox="allow-scripts" src="data:text/html;charset=utf-8;base64,'
+        base64 -w0 /tmp/source
+        printf '%s' '"></iframe>'
+    } > /tmp/frame.html
+    "$@" file:///tmp/frame.html
+fi
 /usr/bin/cwebp -quiet -resize 640 0 -q 78 /tmp/capture.png -o /tmp/capture.webp

@@ -70,3 +70,8 @@ service access. The optional profile has no callers in the shared worker.
 The independent plan critique identified input limits, URL resolution,
 readiness and explicit test ownership. The clarified plan addresses all
 four. The initial HTML-only implementation is the regression baseline.
+
+The pilot now has separate input modes, a guest-only renderer and a pinned
+builder fixture. The CI workflow checks real assets, missing resources,
+a script exception and a script that never mounts the root. Hosted acceptance
+and independent review apply to the complete candidate.
