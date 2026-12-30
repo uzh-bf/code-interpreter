@@ -33,6 +33,8 @@ if [ "$$" -eq 1 ]; then
             /usr/bin/env -i HOME=/tmp PATH=/usr/bin:/bin LANG=C.UTF-8 \
             /usr/local/bin/artifact-capture "$mode" >/dev/null 2>&1; then
             echo "CAPTURE-RENDERED $(cut -d' ' -f1 /proc/uptime)"
+            [ -f /tmp/capture.webp ]
+            [ ! -L /tmp/capture.webp ]
             size=$(wc -c < /tmp/capture.webp)
             if [ "$size" -gt 0 ] && [ "$size" -le 1048576 ]; then
                 printf '\nCAPTURE-WEBP '

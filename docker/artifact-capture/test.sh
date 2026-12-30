@@ -1,19 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 image=${1:?provide the locally built pilot image}
-mode=()
-device=()
-case "${2:-}" in
-  '') device=(--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)") ;;
-  --local-emulation) mode=(--local-emulation) ;;
-  *) exit 2 ;;
-esac
 run=(docker run --rm -i --network none --read-only --cap-drop ALL
      --security-opt no-new-privileges --pids-limit 96 --cpus 1 --memory 850m
      --tmpfs '/tmp:rw,nosuid,nodev,noexec,size=16m')
-capture() {
-  "${run[@]}" "${device[@]}" --env CAPTURE_TEST_CANARY=synthetic-host-only "$image" "${mode[@]}" "$@"
-}
+capture=("${run[@]}" --env CAPTURE_TEST_CANARY=synthetic-host-only)
+case "${2:-}" in
+  '') capture+=(--device /dev/kvm --group-add "$(stat -c %g /dev/kvm)" "$image") ;;
+  --local-emulation) capture+=("$image" --local-emulation) ;;
+  *) exit 2 ;;
+esac
 verify_pixels() {
   "${run[@]}" --entrypoint /usr/bin/python3 "$image" -c '
 import io, sys
@@ -29,7 +25,7 @@ print("Guest produced the expected colors:", *colors)
 ' "$@"
 }
 printf '%s' '<style>*{margin:0}main{height:100vh}</style><main></main><script>document.querySelector("main").style.background="linear-gradient(90deg,#1122aa 50%,#33bb44 50%)"</script>' |
-  capture | verify_pixels 1122aa 33bb44
+  "${capture[@]}" | verify_pixels 1122aa 33bb44
 
 if [[ -z "${ARTIFACT_BUILDER_IMAGE:-}" ]]; then
   echo "HTML only. Set ARTIFACT_BUILDER_IMAGE to exercise the React builder."
@@ -57,7 +53,7 @@ docker run --rm -i --network none --read-only --tmpfs /tmp:rw,nosuid,nodev,size=
   ]
 }
 JSON
-capture --bundle < "$bundle" | verify_pixels 1122aa 33bb44 ee8822
+"${capture[@]}" --bundle < "$bundle" | verify_pixels 1122aa 33bb44 ee8822
 
 # A browser process can exit successfully after a JS error. Verify guest rejection,
 # distinguishing the missing render from a failure to boot or start the container.
@@ -71,7 +67,7 @@ else:
     next(f for f in doc["files"] if f["path"] == "index.js")["content"] = sys.argv[1]
 json.dump(doc, sys.stdout)
 ' "$broken" < "$bundle" > "$scratch/broken.json"
-  if capture --bundle < "$scratch/broken.json" > "$scratch/image" 2> "$scratch/log"; then
+  if "${capture[@]}" --bundle < "$scratch/broken.json" > "$scratch/image" 2> "$scratch/log"; then
     echo "Broken script produced a capture" >&2
     exit 1
   fi
