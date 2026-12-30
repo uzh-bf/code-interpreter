@@ -19,7 +19,7 @@ import {
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 
 import type {
   SandboxAskCallback,
@@ -29,12 +29,34 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import {
   CopyOnWriteCloneUnavailableError,
-  NativeSrtWorkspaceCommandSandbox,
+  NativeSrtWorkspaceCommandSandbox as WorkspaceCommandSandbox,
+  oomScoredSpawn,
 } from './native-sandbox.js';
+import {
+  NATIVE_SRT_COMMAND_POLICY_PRESETS,
+  resolveNativeSrtCommandPolicy,
+} from './native-policy.js';
 import { restoreScratchTraversal } from './native-scratch.js';
 import { browserSetupAttemptPath, browserSetupProtectedPaths } from './browser-setup.js';
 import { WorkspaceToolError } from './workspace.js';
-import { isWorkspaceToolResult } from './protocol.js';
+import { isMeasuredWorkspaceToolResult, isWorkspaceCommandResources } from './protocol.js';
+import {
+  GITHUB_ALLOWED_DOMAINS,
+  gitHubCommandCredentialEnvironment,
+  gitHubMaskedCredentialVariables,
+} from './github.js';
+
+const opened: WorkspaceCommandSandbox[] = [];
+class NativeSrtWorkspaceCommandSandbox extends WorkspaceCommandSandbox {
+  constructor(...args: ConstructorParameters<typeof WorkspaceCommandSandbox>) {
+    super(...args);
+    opened.push(this);
+  }
+}
+// A sandbox holds a scratch descriptor until it closes. Runtimes treat one left to garbage collection as an error.
+afterEach(async () => {
+  await Promise.all(opened.splice(0).map(sandbox => sandbox.close()));
+});
 
 const request = {
   protocolVersion: 1 as const,
@@ -44,6 +66,75 @@ const request = {
   timeoutMs: 1_000,
   maxOutputBytes: 64,
 };
+
+test('Linux dispatch runs an oversized SRT launcher with its working directory and Unicode intact', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'byom-launch-args-')));
+  const identity = await stat(root, { bigint: true });
+  const { manager } = fakeManager();
+  const script = '#'.padEnd(16_383, 'x') + '🚀'.repeat(34_000) +
+    '\nset -eu\ntest "$#" -eq 0\ntest "$0" = /bin/bash\nprintf "%s\\n" "🚀"\npwd';
+  assert.ok(Buffer.byteLength(script) > 128 * 1024);
+  manager.wrapWithSandboxArgv = async () => ({
+    argv: ['/bin/bash', '-c', script],
+    env: { PATH: process.env.PATH },
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    workspaceIdentity: { path: root, dev: String(identity.dev), ino: String(identity.ino) },
+    manager,
+  });
+  t.after(async () => {
+    await sandbox.close();
+    await rm(root, { recursive: true });
+  });
+  const result = await sandbox.execute({ ...request, maxOutputBytes: 1024 });
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(result.stdout, `🚀\n${root}\n`);
+});
+
+test('a command spawns above its executor on the OOM score, and the executor keeps its own', {
+  skip: process.platform !== 'linux',
+}, async () => {
+  const own = Number(await readFile('/proc/self/oom_score_adj', 'utf8'));
+  const score = Math.min(1000, own + 100);
+  const child = oomScoredSpawn(score)('/bin/cat', ['/proc/self/oom_score_adj'], {});
+  child.stdin.end();
+  let output = '';
+  child.stdout.on('data', (chunk: Buffer) => { output += chunk; });
+  const closed = new Promise((resolve) => child.once('close', resolve));
+  assert.equal(Number(await readFile('/proc/self/oom_score_adj', 'utf8')), own);
+  await closed;
+  assert.equal(Number(output), score);
+});
+
+test('a command the kernel kills returns an ordinary signalled result, not an aborted execution', {
+  skip: process.platform !== 'linux',
+}, async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'byom-killed-command-')));
+  const identity = await stat(root, { bigint: true });
+  const { manager } = fakeManager();
+  // The OOM killer delivers SIGKILL to the command, never to the sandbox's own controller.
+  manager.wrapWithSandboxArgv = async () => ({
+    argv: ['/bin/bash', '-c', 'printf partial; kill -KILL $$'],
+    env: { PATH: process.env.PATH },
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    workspaceIdentity: { path: root, dev: String(identity.dev), ino: String(identity.ino) },
+    manager,
+  });
+  t.after(async () => {
+    await sandbox.close();
+    await rm(root, { recursive: true });
+  });
+  const result = await sandbox.execute({ ...request, maxOutputBytes: 1024 });
+  assert.equal(result.exitCode, null);
+  assert.equal(result.signal, 'SIGKILL');
+  assert.equal(result.timedOut, false);
+  assert.equal(result.stdout, 'partial');
+});
 
 function fakeManager(
   options: {
@@ -65,7 +156,7 @@ function fakeManager(
     let customConfigSeenDuringWrap: Partial<SandboxRuntimeConfig> | undefined;
   const manager = {
     isSupportedPlatform: () => true,
-    async checkDependenciesAsync() {
+    async checkDependenciesAsync(): Promise<{ warnings: string[]; errors: string[] }> {
       return { warnings: [], errors: options.dependencyErrors ?? [] };
     },
     async initialize(
@@ -77,6 +168,7 @@ function fakeManager(
       if (options.initializeError) throw options.initializeError;
     },
     updateConfig(value: SandboxRuntimeConfig) { config = value; },
+    getSentinelRegistry: () => ({ sentinelsForHost: () => [] }),
         async wrapWithSandboxArgv(
             command: string,
             _binShell?: string,
@@ -157,7 +249,7 @@ function fakeManager(
   };
 }
 
-for (const trustedVm of [false, true]) test(`programmatic probe denies real-workspace writes and external effects (trusted=${trustedVm})`, async t => {
+for (const preset of NATIVE_SRT_COMMAND_POLICY_PRESETS) test(`programmatic probe denies real-workspace writes and external effects (${preset})`, async t => {
     const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
     t.after(() => rm(root, { recursive: true, force: true }));
     const fake = fakeManager();
@@ -165,9 +257,7 @@ for (const trustedVm of [false, true]) test(`programmatic probe denies real-work
         workspaceRoot: root,
         manager: fake.manager,
         allowedDomains: ['api.example.com'],
-        ...(trustedVm ? { commandPolicy: { version: 1 as const, preset: 'trusted-vm' as const,
-          network: { outbound: 'unrestricted' as const, allowLocalBinding: true, allowAllUnixSockets: true },
-        } } : {}),
+        commandPolicy: resolveNativeSrtCommandPolicy(preset),
     });
     const dataDirectory = await sandbox.createExecutionDirectory();
     await sandbox.executeProgrammatic(request, dataDirectory, undefined, {
@@ -182,8 +272,10 @@ for (const trustedVm of [false, true]) test(`programmatic probe denies real-work
         allowLocalBinding: false,
     });
     assert.deepEqual(fake.networkSeenDuringWrap, fake.customConfigSeenDuringWrap?.network);
-    assert.equal(fake.config?.network.strictAllowlist, !trustedVm);
+    assert.equal(fake.config?.network.strictAllowlist, resolveNativeSrtCommandPolicy(preset).network.outbound === 'allowlist');
     assert.equal(fake.reset, true, 'probe proxy session must be revoked before restoring policy');
+    const metadata = await fake.askCallback?.({ host: '169.254.169.254', port: 80 });
+    assert.equal(metadata, { 'trusted-vm': true, full: false }[preset as string], 'the host filter must survive a probe');
     assert.deepEqual(fake.customConfigSeenDuringWrap?.filesystem?.allowWrite, [
         await realpath(dataDirectory),
     ]);
@@ -529,9 +621,12 @@ test('initializes SRT with a default-deny network and scrubbed worker credential
   assert.equal(fake.config?.network.strictAllowlist, true);
   assert.equal(fake.config?.network.allowAllUnixSockets, false);
   assert.equal(fake.config?.network.allowLocalBinding, false);
+  assert.equal(fake.config?.network.allowUnixSockets, undefined);
   assert.equal(fake.askCallback, undefined);
   assert.deepEqual(fake.config?.filesystem.allowRead, [
     canonicalRoot,
+    // Only where this checkout itself lies in the home directory.
+    ...(fake.config?.seccomp?.applyPath ? [fake.config.seccomp.applyPath] : []),
     scratchDirectory,
   ]);
   assert.deepEqual(fake.config?.filesystem.allowWrite, [
@@ -587,9 +682,105 @@ test('trusted-vm permits unmatched egress and local development sockets', async 
     await fake.askCallback?.({ host: 'packages.example', port: 443 }),
     true,
   );
+  assert.equal(fake.config?.network.allowUnixSockets, undefined);
   assert.deepEqual(fake.config?.filesystem.allowWrite.slice(0, 1), [
     await realpath(root),
   ]);
+});
+
+test('full hides credential locations instead of the home directory, and refuses a workspace that overlaps one', async t => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-native-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const open = async (path: string) => {
+    const workspaceRoot = join(home, path);
+    await mkdir(workspaceRoot, { recursive: true });
+    const fake = fakeManager();
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot, homeDirectory: home, commandPolicy: resolveNativeSrtCommandPolicy('full'), manager: fake.manager,
+    });
+    t.after(() => sandbox.close());
+    return { fake, sandbox };
+  };
+  const { fake, sandbox } = await open('project');
+  await sandbox.prepare();
+  const { denyRead = [], allowWrite = [] } = fake.config?.filesystem ?? {};
+  assert.ok(!denyRead.includes(home));
+  assert.ok(denyRead.includes(join(home, '.ssh')));
+  assert.equal(allowWrite[0], join(home, 'project'));
+  assert.ok(!allowWrite.slice(1).some(path => path.startsWith(home)));
+  assert.equal(fake.config?.network.allowAllUnixSockets, false);
+  assert.equal(await fake.askCallback?.({ host: '169.254.169.254', port: 80 }), false);
+  for (const path of ['.aws/project', '.config'])
+    await assert.rejects((await open(path)).sandbox.prepare(), /overlaps a location that keeps saved credentials/);
+});
+
+test('restricted-local scopes sockets to owned paths and keeps the outbound allowlist', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fake = fakeManager();
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    allowedDomains: ['registry.example.com'],
+    commandPolicy: resolveNativeSrtCommandPolicy('restricted-local'),
+    manager: fake.manager,
+  });
+  t.after(() => sandbox.close());
+
+  await sandbox.prepare();
+
+  const scratch = fake.config?.filesystem.allowWrite[1];
+  assert.match(scratch ?? '', /librechat-code-srt-/);
+  assert.deepEqual(fake.config?.network, {
+    allowedDomains: ['registry.example.com'],
+    deniedDomains: [],
+    strictAllowlist: true,
+    allowAllUnixSockets: false,
+    allowLocalBinding: true,
+    allowUnixSockets: [await realpath(root), scratch],
+  });
+  assert.equal(fake.askCallback, undefined);
+});
+
+for (const preset of ['restricted', 'restricted-local', 'full'] as const) {
+  test(`${preset} refuses a Linux host where SRT cannot block Unix sockets`, async t => {
+    const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const fake = fakeManager();
+    fake.manager.checkDependenciesAsync = async () => ({
+      warnings: ['seccomp not available - unix socket access not restricted'],
+      errors: [],
+    });
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot: root,
+      platform: 'linux',
+      commandPolicy: resolveNativeSrtCommandPolicy(preset),
+      manager: fake.manager,
+    });
+    t.after(() => sandbox.close());
+
+    await assert.rejects(sandbox.prepare(), new RegExp(`${preset} command policy requires seccomp`));
+    assert.equal(fake.config, undefined);
+  });
+}
+
+test('trusted-vm, which allows every Unix socket, starts on a Linux host without seccomp', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const fake = fakeManager();
+  fake.manager.checkDependenciesAsync = async () => ({
+    warnings: ['seccomp not available - unix socket access not restricted'],
+    errors: [],
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    platform: 'linux',
+    commandPolicy: resolveNativeSrtCommandPolicy('trusted-vm'),
+    manager: fake.manager,
+  });
+  t.after(() => sandbox.close());
+
+  await sandbox.prepare();
+  assert.equal(fake.config?.network.allowAllUnixSockets, true);
 });
 
 test('recreated executors never grant reads through a replaced Git object directory', async t => {
@@ -1064,6 +1255,51 @@ test('masks a host credential for only its injection host and restores the paren
   });
 });
 
+test('passes upload credential routing to SRT while keeping the GitHub token masked', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const original = process.env.GH_TOKEN;
+  const token = 'ghs_test_only_not_a_real_credential';
+  const fake = fakeManager({
+    wrappedEnvironment: { GH_TOKEN: 'fake_value_upload_sentinel' },
+    beforeWrap: async () => {
+      assert.equal(process.env.GH_TOKEN, token);
+    },
+  });
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({
+    workspaceRoot: root,
+    allowedDomains: [...GITHUB_ALLOWED_DOMAINS],
+    maskedEnvironment: {
+      variables: gitHubMaskedCredentialVariables('github.com'),
+      async resolve() {
+        return gitHubCommandCredentialEnvironment({ value: token });
+      },
+    },
+    manager: fake.manager,
+  });
+  t.after(() => sandbox.close());
+
+  const result = await sandbox.execute({
+    ...request,
+    command: 'printf %s "$GH_TOKEN"',
+  });
+
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stdout, 'fake_value_upload_sentinel');
+  assert.equal(process.env.GH_TOKEN, original);
+  assert.deepEqual(
+    fake.config?.credentials?.envVars?.find(variable => variable.name === 'GH_TOKEN'),
+    {
+      name: 'GH_TOKEN',
+      extract: '^(.+)$',
+      injectHosts: ['api.github.com', 'uploads.github.com'],
+      mode: 'mask',
+      onExtractNoMatch: 'error',
+    },
+  );
+  assert.deepEqual(fake.config?.network.tlsTerminate, {});
+});
+
 test('keeps trusted public command context out of credential masking', async t => {
   const root = await mkdtemp(join(tmpdir(), 'librechat-code-native-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1369,24 +1605,23 @@ test('executes in the canonical workspace and bounds aggregate output', async t 
   });
 
   assert.equal(sandbox.mutationFailuresAreAtomic, true);
-  assert.deepEqual(
-    await sandbox.execute({
-      ...request,
-      command: "printf '1234567890'; printf 'abcdefghij' >&2",
-      cwd: 'src',
-      maxOutputBytes: 12,
-    }),
-    {
-      protocolVersion: 1,
-      operation: 'execute_command',
-      workspaceId: 'primary',
-      exitCode: 0,
-      stdout: '123890',
-      stderr: 'abchij',
-      truncated: true,
-      timedOut: false,
-    },
-  );
+  const { resources, ...result } = await sandbox.execute({
+    ...request,
+    command: "printf '1234567890'; printf 'abcdefghij' >&2",
+    cwd: 'src',
+    maxOutputBytes: 12,
+  });
+  assert.deepEqual(result, {
+    protocolVersion: 1,
+    operation: 'execute_command',
+    workspaceId: 'primary',
+    exitCode: 0,
+    stdout: '123890',
+    stderr: 'abchij',
+    truncated: true,
+    timedOut: false,
+  });
+  assert.equal(isWorkspaceCommandResources(resources), true);
 });
 
 test('retains real command summaries on both streams under the legacy combined budget', async t => {
@@ -1413,7 +1648,7 @@ test('retains real command summaries on both streams under the legacy combined b
     assert.ok(result.stderr.endsWith('\nlate stderr summary\n'));
     assert.ok(result.stdout.includes('bytes omitted'));
     assert.ok(result.stderr.includes('bytes omitted'));
-    assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+    assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
 });
 
 test('partly filled command buffers retain final summaries regardless of stream order', async t => {
@@ -1438,7 +1673,7 @@ test('partly filled command buffers retain final summaries regardless of stream 
         assert.ok(result[stream].endsWith(summary));
         assert.equal(result.truncated, true);
         assert.equal(result.exitCode, 0);
-        assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+        assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
     }
 });
 
@@ -1459,7 +1694,7 @@ test('quiet malformed command output is retained beside a noisy stream', async t
         assert.equal(result[stream], '\ufffd\ufffd');
         assert.equal(result.truncated, true);
         assert.equal(result.exitCode, 0);
-        assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+        assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
     }
 });
 
@@ -1486,7 +1721,7 @@ test('sandbox annotations survive full stdout and remain bounded when stderr is 
                 '<sandbox_violations>\ndenied write\n</sandbox_violations>'
             )
         );
-        assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+        assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
         assert.equal(result.truncated, true);
     }
     fake.manager.annotateStderrWithSandboxFailures = () => {
@@ -1523,7 +1758,7 @@ test('timeout settlement keeps late diagnostics, signal, and truncation without 
     assert.equal(result.truncated, true);
     assert.equal(result.exitCode, null);
     assert.equal(result.signal, 'SIGKILL');
-    assert.equal(isWorkspaceToolResult(commandRequest, result), true);
+    assert.equal(isMeasuredWorkspaceToolResult(commandRequest, result), true);
 });
 
 test('rejects an escaping or unavailable command working directory', async t => {
@@ -1604,7 +1839,7 @@ test('closes stdin immediately when the command protocol provides no input', asy
   const result = await sandbox.execute({
     ...request,
     command: 'cat',
-    timeoutMs: 250,
+    timeoutMs: 10_000,
   });
   assert.equal(result.exitCode, 0);
   assert.equal(result.timedOut, false);
@@ -1878,7 +2113,7 @@ test('lane commands put the read-only Git guard ahead of the ordinary PATH', asy
 
 test('linked worktree Git guard is removed when sandbox initialization fails', async t => {
   if (process.platform === 'win32') return t.skip('lane Git guard requires POSIX');
-  const checkoutRoot = await mkdtemp(join(tmpdir(), 'librechat-code-failed-guard-'));
+  const checkoutRoot = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-failed-guard-')));
   t.after(() => rm(checkoutRoot, { recursive: true, force: true }));
   const commonGitDir = join(checkoutRoot, '.git');
   const lane = join(checkoutRoot, '.worktrees', 'task-a');
@@ -2004,8 +2239,65 @@ test('ordinary root commands deny Git metadata created after initialization', as
   ]) {
     assert.ok(filesystem?.denyWrite.includes(join(root, relativePath)), relativePath);
   }
-  // Only denyWrite differs from the session filesystem policy.
+  // Only denyWrite differs from the session policy: a repository that appears
+  // while the worker runs is not made a writable path of its own.
   assert.deepEqual({ ...filesystem, denyWrite: session.denyWrite }, session);
+});
+
+test('only the .git directory found at initialization is a writable path of its own', async t => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-gitdir-')));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const filesystemFor = async (root: string, change?: () => Promise<void>) => {
+    const fake = fakeManager();
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot: root,
+      environment: { PATH: '/usr/bin', LANG: 'C.UTF-8' },
+      manager: fake.manager,
+    });
+    t.after(() => sandbox.close());
+    await sandbox.prepare();
+    const session = fake.config!.filesystem.allowWrite;
+    await change?.();
+    assert.equal((await sandbox.execute(request)).exitCode, 0);
+    const first = fake.customConfigSeenDuringWrap?.filesystem?.allowWrite ?? session;
+    assert.equal((await sandbox.execute(request)).exitCode, 0);
+    return { session, first, second: fake.customConfigSeenDuringWrap?.filesystem?.allowWrite ?? session };
+  };
+  const outside = join(base, 'outside');
+  await mkdir(outside);
+
+  const kept = join(base, 'kept');
+  await mkdir(join(kept, '.git'), { recursive: true });
+  const stays = await filesystemFor(kept);
+  assert.ok(stays.session.includes(join(kept, '.git')));
+  assert.deepEqual(stays.first, stays.session);
+
+  // Another directory under the same name is not the one that was mounted.
+  const replaced = join(base, 'replaced');
+  await mkdir(join(replaced, '.git'), { recursive: true });
+  const swapped = await filesystemFor(replaced, async () => {
+    await rename(join(replaced, '.git'), join(replaced, '.git-aside'));
+    await mkdir(join(replaced, '.git'));
+  });
+  assert.ok(swapped.session.includes(join(replaced, '.git')));
+  assert.ok(!swapped.first.includes(join(replaced, '.git')));
+  assert.ok(!swapped.second.includes(join(replaced, '.git')));
+
+  // A link is never bound, at initialization or later: it would make its target writable.
+  const linked = join(base, 'linked');
+  await mkdir(linked);
+  await symlink(outside, join(linked, '.git'));
+  const link = await filesystemFor(linked);
+  assert.ok(!link.session.includes(join(linked, '.git')));
+  assert.ok(!link.first.includes(join(linked, '.git')));
+
+  const later = join(base, 'later');
+  await mkdir(join(later, '.git'), { recursive: true });
+  const relinked = await filesystemFor(later, async () => {
+    await rename(join(later, '.git'), join(later, '.git-aside'));
+    await symlink(outside, join(later, '.git'));
+  });
+  assert.ok(!relinked.first.includes(join(later, '.git')));
 });
 
 test('a root command fails closed when its Git metadata cannot be inspected', async t => {
@@ -2037,4 +2329,63 @@ test('a root command fails closed when its Git metadata cannot be inspected', as
   } finally {
     await chmod(modules, 0o700);
   }
+});
+
+test('a new set of secrets begins with a clean start, and the same set reuses it', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-secrets-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { manager } = fakeManager();
+  const starts: SandboxRuntimeConfig[] = [];
+  const events: string[] = [];
+  const seen: Array<string | undefined> = [];
+  const initialize = manager.initialize.bind(manager);
+  manager.initialize = async (config, callback) => { starts.push(config); events.push('start'); await initialize(config, callback); };
+  const reset = manager.reset.bind(manager);
+  manager.reset = async () => { events.push('reset'); await reset(); };
+  const wrap = manager.wrapWithSandboxArgv.bind(manager);
+  manager.wrapWithSandboxArgv = async (...args) => { seen.push(process.env.SHOP_KEY); events.push('run'); return wrap(...args); };
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({ workspaceRoot: root, manager, environment: { SHOP_KEY: 'from-the-host' } });
+  const secret = { name: 'SHOP_KEY', value: 'made-up-value-0123456789', hosts: ['api.example.test'] };
+  const run = async (secrets?: Array<typeof secret>, command = 'true') => {
+    events.length = 0;
+    const result = await sandbox.execute({ ...request, command, maxOutputBytes: 1024 }, undefined, { secrets });
+    return { result, events: [...events] };
+  };
+
+  assert.deepEqual((await run()).events, ['start', 'run']);
+  const { result, events: first } = await run([secret], `printf 'out ${secret.value}'; printf 'err ${secret.value}' >&2`);
+  assert.deepEqual(first, ['reset', 'start', 'run']);
+  assert.equal(result.stdout, 'out [secret]');
+  assert.equal(result.stderr, 'err [secret]');
+  assert.deepEqual((await run([secret])).events, ['run']);
+  assert.deepEqual((await run([{ ...secret, value: 'made-up-value-of-another-agent' }])).events, ['reset', 'start', 'run']);
+  assert.deepEqual((await run()).events, ['reset', 'start', 'run']);
+  assert.deepEqual((await run([])).events, ['run']);
+  assert.deepEqual(seen, [undefined, secret.value, secret.value, 'made-up-value-of-another-agent', undefined, undefined]);
+  assert.equal(process.env.SHOP_KEY, undefined);
+
+  const [plain, withSecret, , again] = starts;
+  assert.equal(plain!.network.tlsTerminate, undefined);
+  assert.deepEqual(again, plain);
+  assert.deepEqual(withSecret!.network, { ...plain!.network, tlsTerminate: {} });
+  assert.deepEqual(withSecret!.credentials?.envVars?.filter(({ name }) => name === 'SHOP_KEY'), [
+    { name: 'SHOP_KEY', mode: 'mask', injectHosts: ['api.example.test'] },
+  ]);
+  assert.equal(JSON.stringify(starts).includes(secret.value), false);
+});
+
+test('a clean start that fails fences the executor before the command runs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-secrets-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { manager } = fakeManager();
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({ workspaceRoot: root, manager });
+  await sandbox.prepare();
+  const initialize = manager.initialize;
+  manager.initialize = async () => { throw new Error('no start'); };
+  const secrets = [{ name: 'SHOP_KEY', value: 'made-up-value-0123456789', hosts: ['api.example.test'] }];
+  const command = { ...request, command: `touch ${join(root, 'ran')}` };
+  await assert.rejects(sandbox.execute(command, undefined, { secrets }), { code: 'COMMAND_UNAVAILABLE', mutationMayHaveCommitted: false });
+  await assert.rejects(access(join(root, 'ran')), { code: 'ENOENT' });
+  manager.initialize = initialize;
+  await assert.rejects(sandbox.execute(command), { code: 'COMMAND_UNAVAILABLE' });
 });

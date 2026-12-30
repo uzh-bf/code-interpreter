@@ -11,6 +11,10 @@
 global:
   # Image pull secrets (if using private registry)
   imagePullSecrets: []
+  # The API, tool-call-server and egress-gateway pods never call the Kubernetes
+  # API, so they mount no service account token. They require both this option
+  # and the top-level automountServiceAccountToken to mount one.
+  automountServiceAccountToken: false
   # Storage class for persistent volumes
   storageClass: ""
 
@@ -31,10 +35,9 @@ hardenedSandboxMode: true
 secrets:
   create: true
 
-# Mount the default ServiceAccount token into the CONTROL-PLANE pods (api, egress-gateway,
-# file-server, tool-call-server, service-worker). None of them calls the Kubernetes API, so set
-# false to drop the auto-mounted token (defense-in-depth). Default true = Kubernetes default
-# behaviour. The untrusted sandbox-runner has its own switch:
+# Set false to disable token mounting for all five control-plane deployments.
+# When true, file-server and service-worker mount a token. The other three
+# also require global.automountServiceAccountToken. The sandbox-runner uses
 # workerSandbox.sandboxServiceAccount.automountServiceAccountToken.
 automountServiceAccountToken: true
 
@@ -235,6 +238,12 @@ workerSandbox:
     affinity: {}
 
   sandboxRunner:
+    gracefulDrain:
+      enabled: false
+      minDelaySeconds: 5
+      timeoutSeconds: 45
+      retryAfterSeconds: 1
+      terminationGracePeriodSeconds: 60
     # Place the untrusted-code sandbox-runner Deployment, Service, ServiceAccount
     # and NetworkPolicy in a SEPARATE namespace from the rest of the release (the
     # service-worker, egress-gateway, api, etc. stay in .Release.Namespace). Empty
@@ -363,6 +372,16 @@ workerSandbox:
       nodeVersion: "24.22.1"
       bunVersion: "1.4.4"
       bashPackageVersion: "5.2.0"
+      # The downloaded Python, Node and Bun archives are checked against a
+      # SHA-256 before they are unpacked. The image holds the values for the
+      # default versions above. For another version give the SHA-256 of the
+      # archive for the CPU type of your nodes; without one the archive is
+      # unpacked with a warning, or refused when `required` is true.
+      checksums:
+        python: ""
+        node: ""
+        bun: ""
+        required: false
       backoffLimit: 2
       resources:
         requests:
@@ -572,6 +591,14 @@ metrics:
   serviceEndpoints:
     # Trusted scrape peers for gateway, file-server and tool-call-server ports.
     ingressFrom: []
+  # The API serves /metrics on its public port. Set CODEAPI_METRICS_TOKEN on the
+  # API (api.extraEnv) to answer only that bearer token, and name the Secret
+  # that holds it here so the PodMonitor sends it:
+  #   apiAuthorization:
+  #     credentials:
+  #       name: codeapi-metrics
+  #       key: token
+  apiAuthorization: {}
   sandboxRunner:
     # Explicit NetworkPolicy peers allowed to scrape the runner when metrics and
     # networkPolicy are enabled. Empty preserves worker-only ingress. This port

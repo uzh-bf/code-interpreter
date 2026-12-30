@@ -1,5 +1,6 @@
 import { format, transports, createLogger } from 'winston';
 import { sanitizeOperationalLogInfo } from '../../shared/operational-log';
+import { lineFormat } from './log-format';
 
 // A runtime string no longer carries evidence that it was a source literal.
 // Normalize all messages and retain only structured, code-declared metadata.
@@ -10,8 +11,7 @@ const logger = createLogger({
   defaultMeta: { service: process.env.SERVICE_NAME ?? 'service-api' },
   format: format.combine(
     operationalLogFormat(),
-    format.timestamp(),
-    format.json(),
+    lineFormat,
   ),
   transports: [new transports.Console()],
 });

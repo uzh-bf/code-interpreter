@@ -11,6 +11,13 @@ export const bridgeStore = new RedisBridgeStore(
   undefined,
   env.BRIDGE_MAX_WORKSPACE_LEASE_SLOTS,
   env.BRIDGE_LANE_GIT,
+  env.BRIDGE_DETACHED_COMMANDS,
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+  env.BRIDGE_COMMAND_RESOURCES,
+  env.BRIDGE_COMMAND_SECRETS,
 );
 export const bridgePairings = new RedisBridgePairingStore(
   connection,
@@ -40,4 +47,6 @@ export default createBridgeRouter({
   allowDynamicWorkers: env.BRIDGE_DYNAMIC_WORKERS,
   maxCommandTimeoutMs: env.JOB_TIMEOUT,
   workspaceImportFile: isWorkspaceImportEnabled(),
+  bodyLimit: env.HTTP_JSON_LIMIT,
+  resultMaxBytes: env.BRIDGE_RESULT_MAX_BYTES,
 });

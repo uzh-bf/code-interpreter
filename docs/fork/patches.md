@@ -715,7 +715,9 @@ Drop when upstream provides equivalent readiness and bounded-failure coverage.
 Required behavior: retry only ECONNREFUSED before an accepted response, preserve
 signed bytes, prohibit redirects, and enforce one absolute deadline and caller
 cancellation across attempts. Re-arm distant timers without 32-bit overflow.
-A timeout, reset, response or ambiguous acceptance never permits a replay.
+An explicit 503 `runner_draining` refusal before parsing or execution can
+retry under its own attempt cap and the same absolute deadline. Timeouts,
+resets, other responses and ambiguous acceptance never permit a replay.
 
 Owned paths: `service/src/sandbox-backend/http.ts`,
 `service/src/sandbox-backend/http.test.ts` and
@@ -1069,3 +1071,106 @@ Additional execution references, not replay units:
 - `docs/project/2026-10-24-codeapi-sustained-load-plan.md`
 - `docs/project/2026-10-25-codeapi-production-qualification-plan.md`
 - `docs/project/2026-10-25-upstream-v1.10.13-plan.md`
+
+### Re-audit basis: upstream v1.11.0
+
+The release builds on v1.10.13 at `2fa9f0d` and integrates `c7bf37d`
+into the fork baseline `f154dd6`. Adopt the upstream file-store pairing check,
+workspace cleanup receipts, detached commands, PDF extraction updates and
+graceful drain behind its existing opt-in. Preserve issuer-scoped storage
+identity, cancellation and guest cleanup, external replica ownership, and
+restricted monitoring peers. An unregistered upload session produces the
+bounded log reason `upload_session_unknown` and the upstream HTTP error
+code. The worker publishing job remains restricted to the upstream repository.
+
+The four merge conflicts were in the worker sandbox Deployment, its chart
+values, and the HTTP sandbox backend with its tests. The chart retains
+external replica ownership and fork security settings while admitting
+upstream's optional drain lifecycle. The HTTP backend combines bounded
+pre-execution drain refusals with the existing connection-refusal and
+cancellation rules. Other overlapping paths retain the compatible changes
+from both parents. The incoming worker publication workflow
+(`.github/workflows/code-package.yml`) keeps its upstream-only repository
+guard. The file server retains missing-bucket readiness and store pairing.
+Its monitor records only the bounded pairing outcome and component.
+
+## Upstream v1.11.1
+
+Adopt upstream commit `4f35385` for large Linux sandbox launch arguments and linked worktree removal. All seven affected worker-package files match the tagged release. This update requires no fork-specific conflict resolution.
+
+## Upstream v1.28.0
+
+The upgrade from `4f35385` to `c2f659c` introduces leased-work draining, worker recovery after interrupted mutations, and bridge checkpoint and restore changes. The integration retains upstream's worker implementation. Three paths overlap with the fork. CI combines the upstream sandbox checks with fork qualification jobs, the public OpenAPI document gains the optional bounded command-failure details, and the bridge tests retain fork command-timeout cases alongside upstream worktree lifecycle and owner-scope expectations. The package publication guard remains restricted to upstream.
+
+The bridge assigns the new worktree owner scope for verified LibreChat JWT and OpenID reuse principals. The fork also accepts verified external issuers. Their principals receive no worktree owner scope under this release. Enabling that capability would require a separate authorization decision and contract tests.
+
+## Upstream v1.29.3
+
+Integrate the eight upstream commits through `071f065` on top of v1.28.0. The two sandbox image builds include the offline React builder and preserve read access to the fork's sandbox helpers. Compose carries the command resource flag alongside the fork's JWT trust configuration. The bridge registration tests combine the upstream lane and resource capability matrix with the fork's configured timeout cases. CI runs the artifact runtime and sandbox checks alongside the fork's cancellation, process cleanup and retained restore checks.
+
+The artifact builder compiles React sources into a bundle. Offline screenshot capture remains a separate consumer that accepts a single HTML document. A caller cannot pass the builder's entry page alone to that profile because the page references separate scripts and styles.
+
+## Upstream v1.29.18
+
+Merge `34c359e` from v1.29.18 with both histories intact. The worker now
+supports Bun, setup on a new account and sealed command secrets. Extraction
+uses the upstream document parsers. Compose binds the API and internal ports
+to loopback by default. The service labels HTTP metrics by route. The sandbox
+returns Typst sources and distinguishes unchanged oversized inputs from
+undelivered outputs.
+
+Six files overlap the fork. CI keeps the retained-checkpoint drill and
+cancellation checks alongside the new Bun and sandbox tests. Compose keeps
+the fork's issuer configuration. The sandbox job retains cancellation and
+cleanup ownership. Rollup and TypeScript include the upstream secrets protocol
+and the fork's logging and observation helpers. The bridge router tests keep
+the configured timeout cases. The worker and extraction packages match the
+tagged source. Package publication remains restricted to upstream.
+
+## Upstream v1.29.25
+
+Integrate the seven upstream commits through `7053bac` on top of v1.29.18.
+The worker package advances to 0.3.0. The fork retains upstream history,
+and the separate capture profile continues to consume offline React bundles.
+
+- **Admission and cancellation.** The regular and programmatic routers
+  count shared runs per authenticated tenant and user. Both keep the
+  own-computer exemption, and an admitted tool run can continue at the
+  limit. The regular route observes disconnects while it acquires a slot
+  and keeps its cancellation fence. The blocking tool route checks for
+  abandonment before starting or resuming work. The timeout and admission
+  tests use the cancellation registry. New jobs carry code once in the
+  payload. The service type still accepts old jobs with a separate code field.
+- **Service startup.** The queue, egress ledger and file server use the
+  upstream Redis certificate verification option. The file server still
+  connects lazily with autostart disabled. Lifecycle checks can refuse public
+  defaults. The service, file and tool loggers apply the fork's allowlist
+  before JSON formatting. Startup warnings use fixed categories for missing
+  settings, published defaults and unverified Redis TLS. They omit variable
+  names and values.
+- **Chart.** The API, egress gateway and tool-call server require both
+  `global.automountServiceAccountToken` and the top-level
+  `automountServiceAccountToken` to mount a token. The global option
+  defaults to false. The file server and service worker retain the top-level
+  switch, and the sandbox keeps its own control. The API PodMonitor alone
+  accepts scrape authorization. Discovery labels, namespace selectors
+  and explicit scrape peers still apply.
+- **Build and delivery.** Both sandbox image builds include the upstream
+  checksum list and retain the fork's guest helpers. The package-init Job
+  accepts operator hashes and strict mode. A mismatch blocks unpacking.
+  An unlisted archive without a supplied hash warns by default and fails
+  when checksums are required. CI adds archive verification alongside the
+  fork's cancellation and recovery checks. Fork releases remain disabled
+  and only upstream can publish the worker package.
+
+## Hosted service CI
+
+The fork builds Linux images from source. In `.github/workflows/ci.yml`,
+keep macOS and AWS Lambda jobs behind the manual `full_upstream` option.
+The Linux suites exercise shared worker code, including protocol and
+enrollment. Run package release checks in the Linux Bun job with Node 24.
+
+To check desktop installation, run Code Package manually from `main` with
+the version in `packages/code/package.json` after CI passes on that commit.
+Only upstream can publish the package. When importing a release, check both
+workflow files for new runner entries and dependencies.

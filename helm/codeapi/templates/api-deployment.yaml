@@ -29,9 +29,7 @@ spec:
       labels:
         {{- include "codeapi.api.selectorLabels" . | nindent 8 }}
     spec:
-      # api does not call the Kubernetes API; the chart-wide automountServiceAccountToken
-      # value (default true) can suppress the auto-mounted SA token.
-      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      automountServiceAccountToken: {{ and .Values.automountServiceAccountToken .Values.global.automountServiceAccountToken }}
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}

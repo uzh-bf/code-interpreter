@@ -73,6 +73,8 @@ contains "$TMP_DIR/runner.yaml" '              containerPort: 2345'
 
 render --namespace control-test --set metrics.enabled=true \
     --set metrics.podMonitorLabels.release=prometheus-test \
+    --set metrics.apiAuthorization.credentials.name=api-scrape \
+    --set metrics.apiAuthorization.credentials.key=token \
     --set workerSandbox.sandboxRunner.namespaceOverride=sandbox-test > "$TMP_DIR/namespaces.yaml"
 resource "$TMP_DIR/namespaces.yaml" PodMonitor telemetry-codeapi-sandbox-runner > "$TMP_DIR/cross-namespace-monitor.yaml"
 contains "$TMP_DIR/cross-namespace-monitor.yaml" '  namespaceSelector:'
@@ -83,11 +85,32 @@ contains "$TMP_DIR/cross-namespace-runner.yaml" '  namespace: sandbox-test'
 for component in api service-worker sandbox-runner egress-gateway file-server tool-call-server; do
     resource "$TMP_DIR/namespaces.yaml" PodMonitor "telemetry-codeapi-$component" > "$TMP_DIR/discovery-monitor.yaml"
     contains "$TMP_DIR/discovery-monitor.yaml" '    release: prometheus-test'
+    if [[ "$component" == api ]]; then
+        contains "$TMP_DIR/discovery-monitor.yaml" '      authorization:'
+        contains "$TMP_DIR/discovery-monitor.yaml" '          name: api-scrape'
+        contains "$TMP_DIR/discovery-monitor.yaml" '          key: token'
+    elif grep -q 'authorization:' "$TMP_DIR/discovery-monitor.yaml"; then
+        echo "Unexpected API credentials on $component" >&2
+        exit 1
+    fi
     resource "$TMP_DIR/namespaces.yaml" Deployment "telemetry-codeapi-$component" > "$TMP_DIR/discovery-deployment.yaml"
     if grep -Fq 'release: prometheus-test' "$TMP_DIR/discovery-deployment.yaml"; then
         echo 'Prometheus discovery labels must not change workload labels' >&2
         exit 1
     fi
+done
+render --set global.automountServiceAccountToken=true > "$TMP_DIR/opt-in.yaml"
+render --set global.automountServiceAccountToken=true --set automountServiceAccountToken=false > "$TMP_DIR/disabled.yaml"
+for component in api egress-gateway tool-call-server file-server service-worker sandbox-runner; do
+    expected=false
+    if [[ "$component" == file-server || "$component" == service-worker ]]; then expected=true; fi
+    resource "$TMP_DIR/default.yaml" Deployment "telemetry-codeapi-$component" > "$TMP_DIR/token.yaml"
+    contains "$TMP_DIR/token.yaml" "      automountServiceAccountToken: $expected"
+    if [[ "$component" != sandbox-runner ]]; then expected=true; fi
+    resource "$TMP_DIR/opt-in.yaml" Deployment "telemetry-codeapi-$component" > "$TMP_DIR/token.yaml"
+    contains "$TMP_DIR/token.yaml" "      automountServiceAccountToken: $expected"
+    resource "$TMP_DIR/disabled.yaml" Deployment "telemetry-codeapi-$component" > "$TMP_DIR/token.yaml"
+    contains "$TMP_DIR/token.yaml" '      automountServiceAccountToken: false'
 done
 resource "$TMP_DIR/enabled.yaml" PodMonitor telemetry-codeapi-sandbox-runner > "$TMP_DIR/same-namespace-monitor.yaml"
 if grep -q 'namespaceSelector:' "$TMP_DIR/same-namespace-monitor.yaml"; then

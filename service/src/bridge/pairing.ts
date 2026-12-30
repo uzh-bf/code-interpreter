@@ -403,11 +403,11 @@ function decryptEnrollmentReplay(ciphertext: string, approval: string, key: Buff
   }
 }
 
-function credentialDigestKey(credentialDigest: string): string {
+export function credentialDigestKey(credentialDigest: string): string {
   return `${PREFIX}:credential:${credentialDigest}`;
 }
 
-function workerIdentityKey(workerId: string): string {
+export function workerIdentityKey(workerId: string): string {
   return `${PREFIX}:identity:${workerId}`;
 }
 
@@ -938,6 +938,11 @@ export class RedisBridgePairingStore {
       );
     }
     return { workerId: args.workerId, credential, expiresAt };
+  }
+
+  /** Whether this server issued the credential and still holds it; the request proof is not checked. */
+  async holds(credential: string): Promise<boolean> {
+    return (await this.redis.exists(credentialDigestKey(digest(credential)))) === 1;
   }
 
   async authorize(args: {

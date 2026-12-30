@@ -13,7 +13,7 @@ import {
 } from '../api/src/execution-manifest';
 
 const mode = process.argv[2] ?? 'unset';
-assert(['unset', 'empty', 'override'].includes(mode));
+assert(['unset', 'empty', 'override', 'artifact', 'fonts'].includes(mode));
 const env = { ...process.env };
 delete env.SANDBOX_PIPE_ADDON;
 if (mode === 'empty') env.SANDBOX_PIPE_ADDON = '';
@@ -29,6 +29,41 @@ mkdirSync(runtime, { recursive: true });
 writeFileSync(`${runtime}/pkg-info.json`, JSON.stringify({ language: 'pipe-smoke', version: '1.0.0' }));
 writeFileSync(`${runtime}/.package-installed`, '');
 writeFileSync(`${runtime}/run`, '#!/bin/sh\nexec /bin/sh "$@"\n', { mode: 0o755 });
+
+// With the artifact build program mounted as part of the Bun runtime, a Bash
+// execution calls it by name, as LibreChat does. Its native module, its threads
+// and its temporary files then meet the real sandbox.
+if (mode === 'artifact') {
+  const metadata = (directory: string, language: string, version: string, entries: string) => {
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(`${directory}/pkg-info.json`, JSON.stringify({ language, version }));
+    writeFileSync(`${directory}/.package-installed`, '');
+    writeFileSync(`${directory}/.env`, `PATH=${entries}/usr/local/bin:/usr/bin:/bin\n`);
+    writeFileSync(`${directory}/run`, '#!/bin/bash\nbash "$@"\n', { mode: 0o755 });
+  };
+  metadata('/pkgs/bun/1.4.4', 'bun', '1.4.4', '/pkgs/bun/1.4.4:');
+  metadata('/pkgs/bash/5.2.0', 'bash', '5.2.0', '');
+}
+const artifact = JSON.stringify({
+  entry: 'App.tsx',
+  files: [{
+    path: 'App.tsx',
+    content: "import { Button } from '/components/ui/button'; export default () => <Button className=\"p-4\">Ok</Button>;",
+  }],
+});
+
+// One page that names three fonts without embedding them. Poppler rebuilds the missing xref table.
+const names = ['Arial', 'TimesNewRoman', 'CourierNew'];
+const namesPdf = [
+  '%PDF-1.4',
+  '1 0 obj <</Type/Catalog/Pages 2 0 R>> endobj',
+  '2 0 obj <</Type/Pages/Kids[3 0 R]/Count 1>> endobj',
+  '3 0 obj <</Type/Page/Parent 2 0 R/MediaBox[0 0 99 99]/Resources<</Font<</F0 4 0 R/F1 5 0 R/F2 6 0 R>>>>>> endobj',
+  ...names.map((name, i) => `${i + 4} 0 obj <</Type/Font/Subtype/TrueType/BaseFont/${name}/Encoding/WinAnsiEncoding>> endobj`),
+  'trailer <</Root 1 0 R/Size 7>>',
+  '%%EOF',
+  '',
+].join('\n');
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const server = spawn('/sandbox_api/entrypoint.sh', [], {
@@ -55,13 +90,48 @@ try {
     await Bun.sleep(100);
   }
   assert(ready, 'guest API did not become ready');
-  const body = {
+  const pipes = {
     session_id: 'pipe-addon-smoke',
     language: 'pipe-smoke',
     version: '1.0.0',
     stdin: 'packaged anonymous pipes work\n',
     files: [{ name: 'main.sh', content: 'IFS= read -r line; printf "%s\\n" "$line"; printf "pipe stderr\\n" >&2' }],
   };
+  const build = {
+    ...pipes,
+    language: 'bash',
+    version: '5.2.0',
+    stdin: artifact,
+    files: [{
+      name: 'main.sh',
+      content: 'cat > /tmp/in.json; artifact-build /tmp/in.json /tmp/out.json && head -c 10 /tmp/out.json; echo; printf "pipe stderr\\n" >&2',
+    }],
+  };
+  // pdffonts names the installed file fontconfig picks for a font the PDF does not embed.
+  // With the font folders alone, as without the mount, these names do not find their own files.
+  const fonts = {
+    ...pipes,
+    files: [
+      {
+        name: 'main.sh',
+        content: [
+          'for f in /etc/fonts/conf.d/*.conf; do [ -r "$f" ] || echo "unreadable $f"; done',
+          'touch /etc/fonts/probe 2>/dev/null && echo "/etc/fonts is writable"',
+          "installed() { pdffonts -subst names.pdf 2>/dev/null | grep -o '[A-Za-z-]*[.]ttf'; }",
+          'installed',
+          '[ "$(FONTCONFIG_FILE=$PWD/bare.conf installed)" != "$(installed)" ] || echo "same without the mount"',
+          'printf "pipe stderr\\n" >&2',
+        ].join('\n'),
+      },
+      { name: 'names.pdf', content: namesPdf },
+      { name: 'bare.conf', content: '<fontconfig><dir>/usr/share/fonts</dir></fontconfig>' },
+    ],
+  };
+  const cases = {
+    artifact: { body: build, stdout: '{"ok":true\n' },
+    fonts: { body: fonts, stdout: 'LiberationSans-Regular.ttf\nLiberationSerif-Regular.ttf\nLiberationMono-Regular.ttf\n' },
+  };
+  const { body, stdout } = cases[mode as keyof typeof cases] ?? { body: pipes, stdout: pipes.stdin };
   const request = (manifest?: string) => fetch(`${base}/execute`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...(manifest ? { [EXECUTION_MANIFEST_HEADER]: manifest } : {}) },
@@ -81,9 +151,9 @@ try {
   const result = await response.json();
   assert.equal(response.status, 200, JSON.stringify(result));
   assert.equal(result.run.code, 0, JSON.stringify(result));
-  assert.equal(result.run.stdout, body.stdin);
+  assert.equal(result.run.stdout, stdout, JSON.stringify(result));
   assert.equal(result.run.stderr, 'pipe stderr\n');
-  console.log(`PASS: packaged guest execution with ${mode} addon path`);
+  console.log(`PASS: packaged guest execution, ${mode}`);
 } finally {
   server.kill('SIGTERM');
   const timer = setTimeout(() => server.kill('SIGKILL'), 5000);
