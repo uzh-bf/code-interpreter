@@ -1,10 +1,57 @@
 # `@librechat/code`
 
-Provider-neutral protocol and worker CLI for attaching a stateful, sandboxed
-code environment to LibreChat Code API.
+Lets LibreChat work on your own computer, inside a sandbox.
 
-Requires Node.js 22.21 or newer. CI tests Node.js 22 and 24; Node.js 20 is
-unsupported.
+```bash
+npm install -g @librechat/code        # or: bun add -g @librechat/code
+lc-code setup https://chat.example.com
+```
+
+Setup asks which folder LibreChat may work in and what it may do there, then
+opens LibreChat for your approval. After that it starts by itself at login. The
+computer needs no open port. It runs on macOS and Linux; on Windows, use WSL2.
+
+| Access | Files | Commands |
+| --- | --- | --- |
+| Look (`read`) | Read the folder | None |
+| Edit (`edit`) | Read and change the folder | None |
+| Edit and run (`run`) | Read and change the folder | Sandboxed: no internet, and your home directory is hidden |
+| Full access (`full`) | Read and change the folder | Sandboxed: internet, and read access to the rest of the disk except [known credential locations](src/host-access.ts). They still write only to the folder |
+
+With `full`, a command can read a file outside the folder and send it over the
+internet. A password in an ordinary file, such as another project's `.env`, is
+not hidden.
+
+```bash
+lc-code status      # is it connected, and what may it do
+lc-code access run  # change the access level, without a new approval
+lc-code uninstall   # disconnect; removes the service, the key and the settings
+```
+
+LibreChat waits ten minutes for your approval. If that time runs out, or the
+setup was denied, run the same setup command again: it starts a new one.
+
+The one-command form needs browser approval. LibreChat releases after v0.9.0-rc1
+offer it by default where people may connect their own computers; v0.9.0-rc1 needs
+`browserSetup` in `librechat.yaml`. Without it, add the machine under
+Settings > Data controls > Code execution > Code environments and use the pairing code
+it shows: `lc-code setup --url <url> --worker-id <id>`.
+
+This package is also the provider-neutral protocol and worker for attaching a
+stateful, sandboxed code environment to LibreChat Code API.
+
+Requires Node.js 22.21 or newer, or Bun 1.5 or newer. CI tests Node.js 22 and 24
+and Bun 1.5; Node.js 20 is unsupported. `lc-code` starts on Node.js when a
+supported version is on `PATH`, and on Bun otherwise.
+
+On Bun, start the worker with `lc-code`, not `bun dist/cli.js`: the command turns
+off the `bunfig.toml` and `.env` files Bun would otherwise load from the working
+directory, which may be a project that commands can write.
+
+Bun on Linux, and pnpm, hard link installed packages to a shared cache, so a project
+that uses the same version of a dependency holds the same file as the worker.
+`lc-code` replaces such files with private copies each time it starts. After you
+upgrade the package, restart the worker before it runs more commands.
 
 For a complete machine setup and operations guide, see the
 [self-hosted worker runbook](../../docs/remote-bridge/worker-runbook.md).
@@ -211,9 +258,9 @@ native workspaces need separate worker processes, not multiple instances of
 the default manager in one process. This lifecycle guard does not enable
 parallel assignments on a single bridge worker.
 
-The CLI hosts the native manager in a persistent, dedicated Node executor
-process. It does not inherit the bridge credential, arbitrary host environment,
-or Node loader/debugger options. Workspace policy and per-command masked
+The CLI hosts the native manager in a persistent, dedicated executor process
+on the same runtime. It does not inherit the bridge credential, arbitrary host
+environment, or runtime loader/debugger options. Workspace policy and per-command masked
 credentials travel over private parent/child IPC, never command-line arguments.
 The bridge retains pairing and GitHub App identity management. Cancellation is
 addressed to the active command; executor loss after dispatch is treated as an
@@ -412,8 +459,9 @@ commands receive the same installation scope through `GH_TOKEN` (or
 standard Git LFS filters; hosts using LFS must install `git-lfs`, and checkout
 fails instead of silently leaving pointer files when it is unavailable.
 SRT replaces each real credential with a sentinel inside the sandbox and
-substitutes the real value in its host proxy only for the corresponding Git or
-GitHub API host. On GitHub.com, the CLI token is also substituted for the exact
+substitutes the real value in its host proxy only in request headers, and only
+for the corresponding Git or GitHub API host. Request bodies are forwarded
+unchanged. On GitHub.com, the CLI token is also substituted for the exact
 `uploads.github.com` host used by native issue and PR attachments. This does not
 authorize credential injection into arbitrary GitHub subdomains or asset-storage
 hosts. Use a GitHub CLI version that supports `--attach`; GitHub still decides
@@ -454,19 +502,21 @@ The operator picks one preset per worker with `--command-policy-preset` or
 commands must run a local server or a tool that talks to itself over a socket.
 Choose `restricted-local` for that on a personal or shared Mac: outbound traffic
 stays on the allowlist. Choose `trusted-vm` only when the machine itself is the
-security boundary.
+security boundary. `full` is the "Full access" level of `lc-code setup`, for a
+personal computer whose owner wants commands to work as they do in a terminal.
 
-| | `restricted` | `restricted-local` | `trusted-vm` |
-|---|---|---|---|
-| Outbound | allowlist | allowlist | any destination |
-| Listen on a TCP or UDP port (macOS) | no | yes, on any interface | yes |
-| Connect to loopback services of the host (macOS) | no | yes | yes |
-| Unix sockets (macOS) | none | workspace and scratch directory | all |
-| Unix sockets (Linux) | none | none | all |
+| | `restricted` | `restricted-local` | `full` | `trusted-vm` |
+|---|---|---|---|---|
+| Read outside the workspace | home directory hidden | home directory hidden | all but [credential locations](src/host-access.ts) | home directory hidden |
+| Outbound | allowlist | allowlist | any, except cloud metadata and the host's own loopback through the proxy | any destination |
+| Listen on a TCP or UDP port (macOS) | no | yes, on any interface | yes, on any interface | yes |
+| Connect to loopback services of the host (macOS) | no | yes | yes | yes |
+| Unix sockets (macOS) | none | workspace and scratch directory | workspace and scratch directory | all |
+| Unix sockets (Linux) | none | none | none | all |
 
 A worker that does not know a preset name refuses to start. The preset is part of
 the worker policy digest, and the worker advertises
-`anthropic-srt:restricted-local` or `anthropic-srt:trusted-vm` unless an operator
+`anthropic-srt:<preset>` for every preset but `restricted` unless an operator
 supplied a custom sandbox profile label.
 
 ### Local development on a personal Mac
@@ -725,10 +775,13 @@ and server negotiate `create` in `writeFileModes`.
 `write_file` and `import_file` create missing parent directories one level at
 a time through `mkdirat` on a held root descriptor, so a swapped symlink cannot
 redirect them outside the root. Selected projects, linked-worktree lanes and
-conversation worktrees hold that descriptor for every request; a root
-registered by path alone (`--worker-dir`, `--workspace`, `--environment`) holds
-one for just the write or import whose parent is missing. A root the worker
-cannot hold by descriptor is never advertised `import_file`.
+conversation worktrees hold the descriptor captured when they were selected. A
+root registered by path alone (`--worker-dir`, `--workspace`, `--environment`)
+is captured and held for each request, so every request on a folder runs under
+a held descriptor and the root follows a folder the operator replaces between
+requests. On a host where a root cannot be held by descriptor, the worker says
+so at startup, checks that root's paths by name, and never advertises
+`import_file` for it.
 
 `import_file` copies one stored chat upload into a writable workspace as a
 binary-safe file. It is on by default whenever the worker can perform it:
@@ -879,6 +932,11 @@ once (unless negotiated `replaceAll` selects every non-overlapping match) and
 reject if the file changes before commit. Intermediate replacements are bounded
 before construction, including `replaceAll`; these operations do not create
 directories or execute commands.
+`write_file`, `edit_file` and `preview_edit` refuse a path with a `.git`
+segment, as requested or as resolved, the rule `import_file` has: Git metadata
+changes through git commands. Under a held root the rule also applies to the
+directory a write, edit or import really uses, whatever the path leads to at
+that moment. Reading it stays allowed.
 
 Register one directory already present on the worker machine with the
 worker-directory option:
@@ -1241,6 +1299,57 @@ be upgraded first.
 - A detached command has no server-side fence on its worktree. Its own fence, and
   the receipt left if it is quarantined, expire with the request's outcome instead
   of waiting for a reset.
+
+#### Command secrets
+
+An `execute_command` request can carry `secrets`: named values the command may
+use without reading them. The command finds a placeholder in the environment
+variable of that name. When a request of the command goes to one of the secret's
+hosts, the sandbox's proxy on the worker's machine puts the value into its
+headers in place of the placeholder.
+
+```sh
+curl -H "Authorization: Bearer $SHOP_KEY" https://api.example.com/orders
+```
+
+The caller seals the values for one worker process and one command with
+`sealCommandSecrets` from `@librechat/code/secrets`. The worker makes a new key
+pair at each start, keeps the private half in memory and announces the public
+half as `commandSecrets.publicKey` in its capabilities, which the worker status
+returns. Code API stores and forwards the sealed form only.
+
+- A sealed form is valid for one worker start, one request and exactly its
+  command, working directory, workspace and lane, until its expiry of at most 24
+  hours. Anything else is refused with `SECRETS_UNAVAILABLE` before the command
+  starts, and the worktree is not quarantined. After a worker restart, read the
+  new key from the status and seal again under a new request ID.
+- A name has capital letters, digits and `_`. Names that the worker, the shell,
+  the proxy, certificates or a program loader use are refused, such as `PATH`,
+  `HTTPS_PROXY`, `LD_PRELOAD` or any that starts with `GIT_`, `GH_` or
+  `LIBRECHAT_CODE_`.
+- Each secret names its hosts exactly: no wildcard, port, IP address or local
+  name. A host here does not open the network: the worker's own domain and
+  command policy decides what a command can reach.
+- A value is 8 to 8,192 printable ASCII characters. It is sent in headers only.
+  It is replaced by `[secret]` where it appears in the command's output, as it is
+  or escaped for JSON or a URL.
+- An executor starts its sandbox session again whenever the set of secrets
+  changes, also from some to none. Commands with the same set follow each other
+  without that. A detached command has an executor of its own.
+- While a command has secrets, the sandbox's proxy ends TLS, as it does for
+  GitHub sign-in. Programs find its certificate through the usual variables, such
+  as `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. Apple's own Python 3.9 does not
+  read `SSL_CERT_FILE`: pass the file to `ssl.create_default_context(cafile=...)`
+  there or use another Python.
+- Programmatic executions carry no secrets: the variables are not set there.
+
+The feature is on by default for native-srt commands on Linux and macOS. It is
+not available with a Docker or custom endpoint sandbox or on native Windows. Set
+`CODEAPI_BRIDGE_COMMAND_SECRETS=false` on every Code API replica, or start the
+worker with `--no-command-secrets` (`LIBRECHAT_CODE_COMMAND_SECRETS=false`), to
+opt out. A worker announces its key only to a Code API that offers the feature,
+and a request with `secrets` for a worker without a key is refused, so either
+side can be upgraded first.
 
 `LIBRECHAT_CODE_WORKSPACE_LEASE_SLOTS` is the equivalent worker setting. Both
 ceilings must be integers from 1 to 8; the lower ceiling wins. An older Code API

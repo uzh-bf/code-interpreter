@@ -1109,3 +1109,20 @@ The bridge assigns the new worktree owner scope for verified LibreChat JWT and O
 Integrate the eight upstream commits through `071f065` on top of v1.28.0. The two sandbox image builds include the offline React builder and preserve read access to the fork's sandbox helpers. Compose carries the command resource flag alongside the fork's JWT trust configuration. The bridge registration tests combine the upstream lane and resource capability matrix with the fork's configured timeout cases. CI runs the artifact runtime and sandbox checks alongside the fork's cancellation, process cleanup and retained restore checks.
 
 The artifact builder compiles React sources into a bundle. Offline screenshot capture remains a separate consumer that accepts a single HTML document. A caller cannot pass the builder's entry page alone to that profile because the page references separate scripts and styles.
+
+## Upstream v1.29.18
+
+Merge `34c359e` from v1.29.18 with both histories intact. The worker now
+supports Bun, setup on a new account and sealed command secrets. Extraction
+uses the upstream document parsers. Compose binds the API and internal ports
+to loopback by default. The service labels HTTP metrics by route. The sandbox
+returns Typst sources and distinguishes unchanged oversized inputs from
+undelivered outputs.
+
+Six files overlap the fork. CI keeps the retained-checkpoint drill and
+cancellation checks alongside the new Bun and sandbox tests. Compose keeps
+the fork's issuer configuration. The sandbox job retains cancellation and
+cleanup ownership. Rollup and TypeScript include the upstream secrets protocol
+and the fork's logging and observation helpers. The bridge router tests keep
+the configured timeout cases. The worker and extraction packages match the
+tagged source. Package publication remains restricted to upstream.

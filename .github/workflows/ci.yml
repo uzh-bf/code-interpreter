@@ -50,6 +50,9 @@ jobs:
       - name: Compose bridge configuration
         run: node tests/compose-bridge-config.cjs
 
+      - name: Compose published ports and logins
+        run: node tests/compose-published-ports.cjs
+
       - name: OpenShell evaluation probe (no gateway)
         run: node --test scripts/openshell/probe.test.mjs
 
@@ -287,12 +290,25 @@ jobs:
         # Test the roots copied into the direct/KVM runners, removing the
         # Docker ENV metadata that does not survive that COPY/VM boundary.
         run: |
-          for addon_path in unset empty override; do
+          for mode in unset empty override fonts; do
             docker run --rm --privileged --network none \
               --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
               --entrypoint bun guest-api-test \
-              /work/tests/sandbox_pipe_addon_image.ts "$addon_path"
+              /work/tests/sandbox_pipe_addon_image.ts "$mode"
           done
+      - name: Resolve fonts when started without KVM
+        # The direct runner keeps the launcher's root and takes only some folders from the guest.
+        run: |
+          docker build --target nsjail-builder -t rootfs-setup-test -f "${{ matrix.dockerfile }}" .
+          docker build -t direct-test - <<'EOF'
+          FROM fedora:43
+          COPY --from=guest-api-test / /sandbox-rootfs/
+          COPY --from=rootfs-setup-test /usr/local/bin/sandbox-rootfs-setup /sandbox-rootfs-setup
+          EOF
+          docker run --rm --privileged --network none --tmpfs /host-packages:exec \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/work,readonly" \
+            --entrypoint unshare direct-test --mount /sandbox-rootfs-setup /sandbox-rootfs \
+            /usr/local/bin/bun /work/tests/sandbox_pipe_addon_image.ts fonts
 
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -339,12 +355,12 @@ jobs:
       - name: Verify isolated Redis AOF reopen after process exit
         run: bun test src/test/redis.test.ts
 
-      - name: Verify fleet admission with isolated Redis
+      - name: Verify fleet admission and BullMQ jobs with isolated Redis
         run: |
           redis_socket="$RUNNER_TEMP/byom-admission.sock"
           redis-server --port 0 --unixsocket "$redis_socket" --save '' --appendonly no --daemonize yes
           trap 'redis-cli -s "$redis_socket" shutdown nosave' EXIT
-          BRIDGE_TEST_REDIS_URL="$redis_socket" bun test src/bridge/fleet.test.ts src/workspace-tools/requests.test.ts
+          BRIDGE_TEST_REDIS_URL="$redis_socket" bun test src/bridge/fleet.test.ts src/workspace-tools/requests.test.ts src/bullmq-redis.test.ts
 
       - name: Verify retained workspace restore after a lost reply
         run: |
@@ -406,6 +422,39 @@ jobs:
       - name: Tests
         run: npm test
 
+  code-package-bun-tests:
+    name: Code Package Tests (Bun, ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15]
+    defaults:
+      run:
+        working-directory: packages/code
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.1
+          cache: npm
+          cache-dependency-path: packages/code/package-lock.json
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.5.0
+      - name: Install ripgrep, and Bash 5.2 or newer on macOS for programmatic tests
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            brew install bash ripgrep
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ripgrep
+          fi
+      - run: npm ci
+      - name: Tests
+        run: npm run test:bun
+
   macos-storage-tests:
     name: macOS Storage ACL Tests
     runs-on: macos-15
@@ -423,6 +472,7 @@ jobs:
         run: |
           command -v rg || brew install ripgrep
           node --test dist/root-access.test.js
+          node --test dist/workspace-roots.test.js dist/workspace-git-metadata.test.js
           node --test --test-name-pattern='selected command|selected replay copy|programmatic probes reject' dist/native-sandbox.test.js
       - name: Native environment containment tests
         run: node --test dist/environment.test.js
@@ -435,7 +485,14 @@ jobs:
       - name: Native command policy containment tests
         env:
           LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
-        run: node --test dist/restricted-local-live.test.js
+        run: node --test dist/restricted-local-live.test.js dist/full-access-live.test.js dist/github-headers-live.test.js dist/secrets-live.test.js dist/service.test.js
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.5.0
+      - name: Native environment and command policy containment tests on Bun
+        env:
+          LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
+        run: bun test --timeout 120000 ./dist/environment-live.test.js ./dist/restricted-local-live.test.js ./dist/full-access-live.test.js ./dist/github-headers-live.test.js ./dist/secrets-live.test.js
 
   linux-native-sandbox-tests:
     name: Linux Native Sandbox Tests
@@ -465,6 +522,26 @@ jobs:
           dist/root-git-denies-live.test.js
           dist/checkpoint-isolation-live.test.js
           dist/restricted-local-live.test.js
+          dist/sandbox-helper-live.test.js
+          dist/full-access-live.test.js
+          dist/github-headers-live.test.js
+          dist/secrets-live.test.js
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.5.0
+      - name: The same containment tests on Bun
+        env:
+          LIBRECHAT_CODE_LIVE_SRT_TESTS: '1'
+        run: >-
+          bun test --timeout 120000
+          ./dist/linked-worktrees-live.test.js
+          ./dist/root-git-denies-live.test.js
+          ./dist/checkpoint-isolation-live.test.js
+          ./dist/restricted-local-live.test.js
+          ./dist/sandbox-helper-live.test.js
+          ./dist/full-access-live.test.js
+          ./dist/github-headers-live.test.js
+          ./dist/secrets-live.test.js
 
   lambda-microvm-provisioning:
     name: Lambda MicroVM Provisioning

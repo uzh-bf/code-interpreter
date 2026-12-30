@@ -19,7 +19,7 @@ import {
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 
 import type {
   SandboxAskCallback,
@@ -29,7 +29,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
 import {
   CopyOnWriteCloneUnavailableError,
-  NativeSrtWorkspaceCommandSandbox,
+  NativeSrtWorkspaceCommandSandbox as WorkspaceCommandSandbox,
   oomScoredSpawn,
 } from './native-sandbox.js';
 import {
@@ -45,6 +45,18 @@ import {
   gitHubCommandCredentialEnvironment,
   gitHubMaskedCredentialVariables,
 } from './github.js';
+
+const opened: WorkspaceCommandSandbox[] = [];
+class NativeSrtWorkspaceCommandSandbox extends WorkspaceCommandSandbox {
+  constructor(...args: ConstructorParameters<typeof WorkspaceCommandSandbox>) {
+    super(...args);
+    opened.push(this);
+  }
+}
+// A sandbox holds a scratch descriptor until it closes. Runtimes treat one left to garbage collection as an error.
+afterEach(async () => {
+  await Promise.all(opened.splice(0).map(sandbox => sandbox.close()));
+});
 
 const request = {
   protocolVersion: 1 as const,
@@ -156,6 +168,7 @@ function fakeManager(
       if (options.initializeError) throw options.initializeError;
     },
     updateConfig(value: SandboxRuntimeConfig) { config = value; },
+    getSentinelRegistry: () => ({ sentinelsForHost: () => [] }),
         async wrapWithSandboxArgv(
             command: string,
             _binShell?: string,
@@ -259,8 +272,10 @@ for (const preset of NATIVE_SRT_COMMAND_POLICY_PRESETS) test(`programmatic probe
         allowLocalBinding: false,
     });
     assert.deepEqual(fake.networkSeenDuringWrap, fake.customConfigSeenDuringWrap?.network);
-    assert.equal(fake.config?.network.strictAllowlist, preset !== 'trusted-vm');
+    assert.equal(fake.config?.network.strictAllowlist, resolveNativeSrtCommandPolicy(preset).network.outbound === 'allowlist');
     assert.equal(fake.reset, true, 'probe proxy session must be revoked before restoring policy');
+    const metadata = await fake.askCallback?.({ host: '169.254.169.254', port: 80 });
+    assert.equal(metadata, { 'trusted-vm': true, full: false }[preset as string], 'the host filter must survive a probe');
     assert.deepEqual(fake.customConfigSeenDuringWrap?.filesystem?.allowWrite, [
         await realpath(dataDirectory),
     ]);
@@ -610,6 +625,8 @@ test('initializes SRT with a default-deny network and scrubbed worker credential
   assert.equal(fake.askCallback, undefined);
   assert.deepEqual(fake.config?.filesystem.allowRead, [
     canonicalRoot,
+    // Only where this checkout itself lies in the home directory.
+    ...(fake.config?.seccomp?.applyPath ? [fake.config.seccomp.applyPath] : []),
     scratchDirectory,
   ]);
   assert.deepEqual(fake.config?.filesystem.allowWrite, [
@@ -669,6 +686,32 @@ test('trusted-vm permits unmatched egress and local development sockets', async 
   assert.deepEqual(fake.config?.filesystem.allowWrite.slice(0, 1), [
     await realpath(root),
   ]);
+});
+
+test('full hides credential locations instead of the home directory, and refuses a workspace that overlaps one', async t => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-native-')));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const open = async (path: string) => {
+    const workspaceRoot = join(home, path);
+    await mkdir(workspaceRoot, { recursive: true });
+    const fake = fakeManager();
+    const sandbox = new NativeSrtWorkspaceCommandSandbox({
+      workspaceRoot, homeDirectory: home, commandPolicy: resolveNativeSrtCommandPolicy('full'), manager: fake.manager,
+    });
+    t.after(() => sandbox.close());
+    return { fake, sandbox };
+  };
+  const { fake, sandbox } = await open('project');
+  await sandbox.prepare();
+  const { denyRead = [], allowWrite = [] } = fake.config?.filesystem ?? {};
+  assert.ok(!denyRead.includes(home));
+  assert.ok(denyRead.includes(join(home, '.ssh')));
+  assert.equal(allowWrite[0], join(home, 'project'));
+  assert.ok(!allowWrite.slice(1).some(path => path.startsWith(home)));
+  assert.equal(fake.config?.network.allowAllUnixSockets, false);
+  assert.equal(await fake.askCallback?.({ host: '169.254.169.254', port: 80 }), false);
+  for (const path of ['.aws/project', '.config'])
+    await assert.rejects((await open(path)).sandbox.prepare(), /overlaps a location that keeps saved credentials/);
 });
 
 test('restricted-local scopes sockets to owned paths and keeps the outbound allowlist', async t => {
@@ -1774,7 +1817,7 @@ test('closes stdin immediately when the command protocol provides no input', asy
   const result = await sandbox.execute({
     ...request,
     command: 'cat',
-    timeoutMs: 250,
+    timeoutMs: 10_000,
   });
   assert.equal(result.exitCode, 0);
   assert.equal(result.timedOut, false);
@@ -2048,7 +2091,7 @@ test('lane commands put the read-only Git guard ahead of the ordinary PATH', asy
 
 test('linked worktree Git guard is removed when sandbox initialization fails', async t => {
   if (process.platform === 'win32') return t.skip('lane Git guard requires POSIX');
-  const checkoutRoot = await mkdtemp(join(tmpdir(), 'librechat-code-failed-guard-'));
+  const checkoutRoot = await realpath(await mkdtemp(join(tmpdir(), 'librechat-code-failed-guard-')));
   t.after(() => rm(checkoutRoot, { recursive: true, force: true }));
   const commonGitDir = join(checkoutRoot, '.git');
   const lane = join(checkoutRoot, '.worktrees', 'task-a');
@@ -2207,4 +2250,63 @@ test('a root command fails closed when its Git metadata cannot be inspected', as
   } finally {
     await chmod(modules, 0o700);
   }
+});
+
+test('a new set of secrets begins with a clean start, and the same set reuses it', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-secrets-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { manager } = fakeManager();
+  const starts: SandboxRuntimeConfig[] = [];
+  const events: string[] = [];
+  const seen: Array<string | undefined> = [];
+  const initialize = manager.initialize.bind(manager);
+  manager.initialize = async (config, callback) => { starts.push(config); events.push('start'); await initialize(config, callback); };
+  const reset = manager.reset.bind(manager);
+  manager.reset = async () => { events.push('reset'); await reset(); };
+  const wrap = manager.wrapWithSandboxArgv.bind(manager);
+  manager.wrapWithSandboxArgv = async (...args) => { seen.push(process.env.SHOP_KEY); events.push('run'); return wrap(...args); };
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({ workspaceRoot: root, manager, environment: { SHOP_KEY: 'from-the-host' } });
+  const secret = { name: 'SHOP_KEY', value: 'made-up-value-0123456789', hosts: ['api.example.test'] };
+  const run = async (secrets?: Array<typeof secret>, command = 'true') => {
+    events.length = 0;
+    const result = await sandbox.execute({ ...request, command, maxOutputBytes: 1024 }, undefined, { secrets });
+    return { result, events: [...events] };
+  };
+
+  assert.deepEqual((await run()).events, ['start', 'run']);
+  const { result, events: first } = await run([secret], `printf 'out ${secret.value}'; printf 'err ${secret.value}' >&2`);
+  assert.deepEqual(first, ['reset', 'start', 'run']);
+  assert.equal(result.stdout, 'out [secret]');
+  assert.equal(result.stderr, 'err [secret]');
+  assert.deepEqual((await run([secret])).events, ['run']);
+  assert.deepEqual((await run([{ ...secret, value: 'made-up-value-of-another-agent' }])).events, ['reset', 'start', 'run']);
+  assert.deepEqual((await run()).events, ['reset', 'start', 'run']);
+  assert.deepEqual((await run([])).events, ['run']);
+  assert.deepEqual(seen, [undefined, secret.value, secret.value, 'made-up-value-of-another-agent', undefined, undefined]);
+  assert.equal(process.env.SHOP_KEY, undefined);
+
+  const [plain, withSecret, , again] = starts;
+  assert.equal(plain!.network.tlsTerminate, undefined);
+  assert.deepEqual(again, plain);
+  assert.deepEqual(withSecret!.network, { ...plain!.network, tlsTerminate: {} });
+  assert.deepEqual(withSecret!.credentials?.envVars?.filter(({ name }) => name === 'SHOP_KEY'), [
+    { name: 'SHOP_KEY', mode: 'mask', injectHosts: ['api.example.test'] },
+  ]);
+  assert.equal(JSON.stringify(starts).includes(secret.value), false);
+});
+
+test('a clean start that fails fences the executor before the command runs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'librechat-secrets-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { manager } = fakeManager();
+  const sandbox = new NativeSrtWorkspaceCommandSandbox({ workspaceRoot: root, manager });
+  await sandbox.prepare();
+  const initialize = manager.initialize;
+  manager.initialize = async () => { throw new Error('no start'); };
+  const secrets = [{ name: 'SHOP_KEY', value: 'made-up-value-0123456789', hosts: ['api.example.test'] }];
+  const command = { ...request, command: `touch ${join(root, 'ran')}` };
+  await assert.rejects(sandbox.execute(command, undefined, { secrets }), { code: 'COMMAND_UNAVAILABLE', mutationMayHaveCommitted: false });
+  await assert.rejects(access(join(root, 'ran')), { code: 'ENOENT' });
+  manager.initialize = initialize;
+  await assert.rejects(sandbox.execute(command), { code: 'COMMAND_UNAVAILABLE' });
 });

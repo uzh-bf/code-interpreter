@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { isCommandSecretsPublicKey, isSealedCommandSecrets } from './secrets-protocol.js';
+import type { SealedCommandSecrets } from './secrets-protocol.js';
 
 export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const BRIDGE_WORKER_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -90,6 +92,7 @@ const BRIDGE_ARTIFACT_EXTENSIONS = new Set([
     '.md',
     '.rst',
     '.tex',
+    '.typ',
     '.txt',
     '.wiki',
     '.csv',
@@ -245,6 +248,7 @@ const BRIDGE_ARTIFACT_MEDIA_TYPES: Readonly<Record<string, string>> = {
   '.tsx': 'text/tsx',
   '.tsv': 'text/tab-separated-values',
   '.txt': 'text/plain',
+  '.typ': 'text/plain',
   '.webp': 'image/webp',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
@@ -526,6 +530,11 @@ export interface BridgeWorkspaceToolCapabilities {
   commandResultFeatures?: WorkspaceCommandResultFeature[];
   /** Omitted by workers that cannot run a command without holding its worktree. */
   commandFeatures?: WorkspaceCommandFeature[];
+  /**
+   * Present when `execute_command` requests may carry `secrets`: the public key to seal them for.
+   * The worker makes a new key at each start. Announced only when Code API offers it.
+   */
+  commandSecrets?: { version: 1; publicKey: string };
   /** Languages that can execute PTC replay inside a selected workspace. */
   programmaticLanguages?: WorkspaceProgrammaticLanguage[];
 }
@@ -768,6 +777,8 @@ export interface WorkspaceExecuteCommandRequest {
   /** Occupies a worker slot without holding its worktree: other operations there are
    * admitted while it runs. Sent only to workers advertising the `detached` command feature. */
   detached?: true;
+  /** Values the command may use. Sent only to workers advertising `commandSecrets`. */
+  secrets?: SealedCommandSecrets;
 }
 
 export interface WorkspaceExecuteCommandResult {
@@ -964,6 +975,7 @@ const WORKSPACE_COMMAND_REQUEST_KEYS = new Set([
   'timeoutMs',
   'maxOutputBytes',
   'detached',
+  'secrets',
 ]);
 const WORKSPACE_IMPORT_REQUEST_KEYS = new Set([
   'protocolVersion',
@@ -1111,6 +1123,8 @@ export interface BridgeWorkerRegistrationResponse {
   supportedWorkspaceCommandResultFeatures?: WorkspaceCommandResultFeature[];
   /** Command request features this Code API can schedule for a capability-aware worker. */
   supportedWorkspaceCommandFeatures?: WorkspaceCommandFeature[];
+  /** This Code API forwards sealed `secrets` on command requests. */
+  supportedWorkspaceCommandSecrets?: true;
   /** Added workspace tool error codes this Code API accepts in settlements. */
   supportedWorkspaceToolErrorCodes?: WorkspaceToolErrorCode[];
 }
@@ -1286,7 +1300,8 @@ export type WorkspaceToolErrorCode =
   | 'COMMAND_TIMEOUT'
   | 'COMMAND_UNAVAILABLE'
   | 'COMMAND_DISABLED'
-  | 'WORKSPACE_INTERRUPTED';
+  | 'WORKSPACE_INTERRUPTED'
+  | 'SECRETS_UNAVAILABLE';
 
 const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'INVALID_PATH',
@@ -1307,6 +1322,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
   'COMMAND_UNAVAILABLE',
   'COMMAND_DISABLED',
   'WORKSPACE_INTERRUPTED',
+  'SECRETS_UNAVAILABLE',
 ]);
 
 /**
@@ -1316,7 +1332,7 @@ const WORKSPACE_TOOL_ERROR_CODES = new Set<WorkspaceToolErrorCode>([
  */
 export const WORKSPACE_TOOL_ERROR_CODE_FALLBACKS: Readonly<
   Partial<Record<WorkspaceToolErrorCode, WorkspaceToolErrorCode>>
-> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED' };
+> = { NOT_FOUND: 'INVALID_PATH', WORKSPACE_INTERRUPTED: 'EXECUTION_ABORTED', SECRETS_UNAVAILABLE: 'INVALID_REQUEST' };
 
 export function isWorkspaceToolErrorCode(
   value: unknown,
@@ -1664,7 +1680,7 @@ export function isSafePortableRelativePath(value: unknown): value is string {
  * spaces (Windows), NTFS stream syntax such as `.git::$INDEX_ALLOCATION`, and
  * the NTFS short name all alias `.git`.
  */
-function isDotGitPathSegment(segment: string): boolean {
+export function isDotGitPathSegment(segment: string): boolean {
   const folded = segment
     .split(':', 1)[0]!
     .toLowerCase()
@@ -2036,6 +2052,7 @@ export function isWorkspaceToolRequest(
       hasOnlyKeys(request, WORKSPACE_COMMAND_REQUEST_KEYS) &&
       (request.detached === undefined ||
         (request.detached === true && request.environmentAction === undefined)) &&
+      (request.secrets === undefined || isSealedCommandSecrets(request.secrets)) &&
       typeof request.command === 'string' &&
       request.command.trim().length > 0 &&
       Buffer.from(request.command).toString('utf8') === request.command &&
@@ -2442,6 +2459,19 @@ export function isValidBridgeWorkspaceToolCapabilities(
       capabilities.commandFeatures[0] !== 'detached')
   ) {
     return false;
+  }
+
+  if (capabilities.commandSecrets !== undefined) {
+    const secrets = capabilities.commandSecrets;
+    if (
+      typeof secrets !== 'object' ||
+      secrets === null ||
+      !('version' in secrets && secrets.version === 1) ||
+      !('publicKey' in secrets && isCommandSecretsPublicKey(secrets.publicKey)) ||
+      !capabilities.operations.includes('execute_command')
+    ) {
+      return false;
+    }
   }
 
   if (

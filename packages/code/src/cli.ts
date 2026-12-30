@@ -1,12 +1,18 @@
-#!/usr/bin/env node
+#!/bin/sh
+":"; // 2>/dev/null; command -v node >/dev/null 2>&1 && { node -e 'const [a, b] = process.versions.node.split("."); process.exit(a > 22 || (a == 22 && b >= 21) ? 0 : 1)' || ! command -v bun >/dev/null 2>&1; } && exec node "$0" "$@"; exec bun --no-env-file --config=/dev/null "$0" "$@"
+// The line above is shell and JavaScript at once: start on a supported Node, or on Bun when there is none.
+import './private-install-run.js';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { lstat, readdir, realpath, stat } from 'node:fs/promises';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 
 import { pairBridgeWorker } from './pairing.js';
 import { commandFailureLogLine } from './command-diagnostics.js';
 import { runSetupCommand } from './setup-cli.js';
+import { isManageCommand, runManageCommand } from './manage-cli.js';
+import { describeAccess } from './access.js';
+import { asOnlyWorker, WorkerStatusFile } from './worker-status.js';
 import { browserSetupProtectedPaths } from './browser-setup.js';
 import { assertPrivateStorageAncestors } from './private-storage.js';
 import { profileRunConfiguration } from './setup.js';
@@ -50,6 +56,7 @@ import {
 import { RuntimeWorkspaceCommandSandbox } from './workspace-runtime.js';
 import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
 import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-pool.js';
+import { CommandSecretsKey, commandSecretsEnabled } from './secrets.js';
 import { commandResourcesEnabled } from './command-resources.js';
 import { GitWorktreeWorkspaceTools, internalWorkspaceId } from './workspace-instances.js';
 import { LaneGitWorkspaceTools, ownsGitMetadata, ownsLinkedWorktreeMetadata } from './lane-git.js';
@@ -373,7 +380,7 @@ async function relay(): Promise<void> {
 async function run(
   runtimeSessionId?: string,
   args: string[] = [],
-  savedProfile?: { path: string; config: WorkerProfile },
+  savedProfile?: { path: string; config: WorkerProfile; status: WorkerStatusFile },
 ): Promise<void> {
     const projectArgs = projectRootArguments(args);
     if (
@@ -592,7 +599,7 @@ async function run(
     );
   }
   if (
-    commandPolicy.network.allowOwnedUnixSockets &&
+    commandPolicy.preset === 'restricted-local' &&
     process.platform !== 'darwin'
   ) {
     process.stderr.write(
@@ -960,6 +967,11 @@ async function run(
         importer: workspaceImporter,
       })
     : undefined;
+  if (localWorkspaceTools?.unheldWorkspaces.length) {
+    process.stderr.write(
+      `librechat-code: this host cannot hold ${localWorkspaceTools.unheldWorkspaces.join(', ')} by descriptor; file tools check its paths by name\n`,
+    );
+  }
   let workspaceTools: WorkspaceToolExecutor | undefined = localWorkspaceTools;
   if (allowWorkspaceCommands && !canonicalWorkerDirectory) {
     throw new Error('Workspace commands require a registered directory');
@@ -1264,6 +1276,12 @@ async function run(
     pooled: nativeCommandSandbox instanceof NativeWorkspaceCommandPool,
     workspaceLeaseSlots,
   });
+  const commandSecrets = commandSecretsEnabled({
+    optOut: args.includes('--no-command-secrets'),
+    enabled: process.env.LIBRECHAT_CODE_COMMAND_SECRETS,
+    native: nativeCommandSandbox != null,
+    platform: process.platform,
+  }) ? new CommandSecretsKey() : undefined;
   if (allowWorkspaceCommands && workspaceTools) {
     workspaceTools = new SandboxWorkspaceTools({
       workspaceTools,
@@ -1272,6 +1290,7 @@ async function run(
         ? { programmaticLanguages: ['bash'] }
         : {}),
       ...(detachedCommands ? { commandFeatures: ['detached'] } : {}),
+      ...(commandSecrets ? { commandSecrets: { version: 1, publicKey: commandSecrets.publicKey } } : {}),
       ...(commandResources && nativeCommandSandbox ? { commandResultFeatures: ['resources'] } : {}),
       commandSandbox:
         nativeCommandSandbox ??
@@ -1610,6 +1629,7 @@ async function run(
   }
   worktreeRetirementScheduler?.start();
   let readinessReported = false;
+  const statusFile = savedProfile?.status;
   try {
     const worker = new BridgeWorker({
       onCommandFailure: event => {
@@ -1639,6 +1659,7 @@ async function run(
         );
       },
       onReady: () => {
+        statusFile?.connected();
         if (readinessReported) return;
         readinessReported = true;
         process.stdout.write('librechat-code: connected and ready\n');
@@ -1652,6 +1673,7 @@ async function run(
       runtimeSupervisor,
       capabilities,
       workspaceTools,
+      ...(commandSecrets && workspaceTools ? { commandSecrets } : {}),
       ...(nativeProgrammaticEnabled && nativeCommandSandbox
         ? {
             workspaceProgrammatic:
@@ -1809,6 +1831,7 @@ async function run(
                     error instanceof Error
                         ? error.message
                         : 'unknown bridge error';
+        statusFile?.problem(message);
                 process.stderr.write(
                     `librechat-code: reconnecting after ${message}\n`,
                 );
@@ -1853,6 +1876,7 @@ async function run(
     // A finished drain releases everything else bound to this run, as a stop does.
     controller.abort();
   } finally {
+    await statusFile?.close();
     try {
       await worktreeRetirementScheduler?.stop();
       await nativeCommandSandbox?.close();
@@ -1928,17 +1952,27 @@ async function clearMutationQuarantine(args: string[]): Promise<void> {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args.length === 1 && (args[0] === '--version' || args[0] === '-v')) {
+    const manifest: unknown = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    if (typeof manifest !== 'object' || manifest === null || !('version' in manifest)) throw new Error('The version is missing from package.json');
+    process.stdout.write(`${String(manifest.version)}\n`);
+    return;
+  }
   if (args.length === 1 && (args[0] === '--help' || args[0] === 'help')) {
     process.stdout.write(`Usage: lc-code <command>
 
-  setup --instance <url>  Browser-approved enrollment and private profile setup
+  setup <LibreChat address>  Connect this computer
+  status                     Show whether it is connected
+  access                     Change what LibreChat may do here
+  uninstall                  Disconnect and remove the service and key
+
   run [--profile <file>]  Start a saved profile or existing worker configuration
   pair <url> <code> --worker-id <id>  Existing one-time pairing flow
   projects --root <directory>       Inspect local Git projects
   reset-workspace <id>              Existing runtime maintenance
   clear-workspace-quarantine       Existing workspace maintenance
 
-Run lc-code setup --help for setup options.
+Run lc-code setup --help for setup options, and lc-code --version for the version.
 librechat-code remains available as a compatibility alias.
 Legacy LIBRECHAT_CODE_* configuration takes precedence over the default profile.
 Saved profiles accept repository instruction settings. Mixing a profile with
@@ -1948,6 +1982,10 @@ other legacy settings or run options is unsupported.
   }
   if (args[0] === 'setup') {
     await runSetupCommand(args.slice(1));
+    return;
+  }
+  if (isManageCommand(args[0])) {
+    await runManageCommand(args[0], args.slice(1));
     return;
   }
   if (args[0] === 'prune-environment-storage') {
@@ -2008,9 +2046,14 @@ other legacy settings or run options is unsupported.
     throw new Error(`Unknown command: ${args[0]}`);
   }
   const configuration = await profileRunConfiguration(args.slice(1));
-  await run(undefined, configuration.args, configuration.profile && configuration.profilePath
-    ? { path: configuration.profilePath, config: configuration.profile }
-    : undefined);
+  if (!configuration.profile || !configuration.profilePath) return run(undefined, configuration.args);
+  await asOnlyWorker(configuration.profilePath, async () => {
+    // Read again: it may have changed while an earlier worker was stopping.
+    const current = await profileRunConfiguration(args.slice(1));
+    if (!current.profile || !current.profilePath) throw new Error('This computer is not set up any more; run lc-code setup');
+    const status = new WorkerStatusFile(current.profilePath, describeAccess(current.profile));
+    await run(undefined, current.args, { path: current.profilePath, config: current.profile, status });
+  });
 }
 main().catch((error: Error) => {
   process.stderr.write(`librechat-code: ${error.message}\n`);
