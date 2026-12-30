@@ -47,4 +47,6 @@ export default createBridgeRouter({
   allowDynamicWorkers: env.BRIDGE_DYNAMIC_WORKERS,
   maxCommandTimeoutMs: env.JOB_TIMEOUT,
   workspaceImportFile: isWorkspaceImportEnabled(),
+  bodyLimit: env.HTTP_JSON_LIMIT,
+  resultMaxBytes: env.BRIDGE_RESULT_MAX_BYTES,
 });

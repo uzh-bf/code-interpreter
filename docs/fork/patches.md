@@ -1126,3 +1126,39 @@ cleanup ownership. Rollup and TypeScript include the upstream secrets protocol
 and the fork's logging and observation helpers. The bridge router tests keep
 the configured timeout cases. The worker and extraction packages match the
 tagged source. Package publication remains restricted to upstream.
+
+## Upstream v1.29.25
+
+Integrate the seven upstream commits through `7053bac` on top of v1.29.18.
+The worker package advances to 0.3.0. The fork retains upstream history,
+and the separate capture profile continues to consume offline React bundles.
+
+- **Admission and cancellation.** The regular and programmatic routers
+  count shared runs per authenticated tenant and user. Both keep the
+  own-computer exemption, and an admitted tool run can continue at the
+  limit. The regular route observes disconnects while it acquires a slot
+  and keeps its cancellation fence. The blocking tool route checks for
+  abandonment before starting or resuming work. The timeout and admission
+  tests use the cancellation registry. New jobs carry code once in the
+  payload. The service type still accepts old jobs with a separate code field.
+- **Service startup.** The queue, egress ledger and file server use the
+  upstream Redis certificate verification option. The file server still
+  connects lazily with autostart disabled. Lifecycle checks can refuse public
+  defaults. The service, file and tool loggers apply the fork's allowlist
+  before JSON formatting. Startup warnings use fixed categories for missing
+  settings, published defaults and unverified Redis TLS. They omit variable
+  names and values.
+- **Chart.** The API, egress gateway and tool-call server require both
+  `global.automountServiceAccountToken` and the top-level
+  `automountServiceAccountToken` to mount a token. The global option
+  defaults to false. The file server and service worker retain the top-level
+  switch, and the sandbox keeps its own control. The API PodMonitor alone
+  accepts scrape authorization. Discovery labels, namespace selectors
+  and explicit scrape peers still apply.
+- **Build and delivery.** Both sandbox image builds include the upstream
+  checksum list and retain the fork's guest helpers. The package-init Job
+  accepts operator hashes and strict mode. A mismatch blocks unpacking.
+  An unlisted archive without a supplied hash warns by default and fails
+  when checksums are required. CI adds archive verification alongside the
+  fork's cancellation and recovery checks. Fork releases remain disabled
+  and only upstream can publish the worker package.

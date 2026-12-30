@@ -96,6 +96,7 @@ const REASONS = new Set([
   'missing_config',
   'not_allowed',
   'not_yet_valid',
+  'redis_tls_unverified',
   'scope_mismatch',
   'store_shared',
   'store_split',

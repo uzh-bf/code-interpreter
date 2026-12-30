@@ -18,6 +18,7 @@ import {
   validateWorkerHardenedConfig,
 } from './secure-startup';
 import logger from './logger';
+import { checkDefaults } from './defaults';
 import { shutdownTelemetry } from './telemetry';
 import { configureExecutionProfileMetrics } from './metrics';
 import { closeHostedAppQueueResources } from './hosted-app/queue';
@@ -117,6 +118,7 @@ function setupQueueListeners(queue: Queue, name: string): void {
  */
 export async function startupApiOnly(): Promise<void> {
   logger.info('Starting API service (no workers)...');
+  checkDefaults({ warn: (message, metadata) => logger.warn(message, metadata) });
   validateApiHardenedConfig();
   validateApiBridgePolicy();
   validateExecutionProfilePolicy({ requireBackendMatch: false });
@@ -147,6 +149,7 @@ export async function startupApiOnly(): Promise<void> {
  */
 export async function startupWorkerOnly(): Promise<void> {
   logger.info('Starting Worker service...');
+  checkDefaults({ warn: (message, metadata) => logger.warn(message, metadata) });
   validateWorkerHardenedConfig();
   validateExecutionProfilePolicy();
   validateSandboxBackendPolicy();
@@ -188,6 +191,7 @@ export async function startupWorkerOnly(): Promise<void> {
  */
 async function gracefulStartup(): Promise<void> {
   logger.info('Starting up service (combined API + Workers)...');
+  checkDefaults({ warn: (message, metadata) => logger.warn(message, metadata) });
   validateApiHardenedConfig();
   validateWorkerHardenedConfig();
   validateExecutionProfilePolicy();

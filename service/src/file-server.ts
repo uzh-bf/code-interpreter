@@ -17,11 +17,11 @@ import { PassThrough } from 'stream';
 import { pipeline } from 'stream/promises';
 import type { BucketItem, BucketItemStat, Client } from 'minio';
 import type { Readable } from 'stream';
-import type * as tls from 'tls';
 import type * as t from './types';
 import { metricsHandler, fileUploads, fileDownloads } from './metrics';
 import { httpMetricsMiddleware } from './middleware/httpMetrics';
-import { internalServiceAuthEnabled, requireInternalServiceAuth } from './internal-service-auth';
+import { INTERNAL_SERVICE_TOKEN_ENV, requireInternalServiceAuth } from './internal-service-auth';
+import { checkDefaults, redisTls } from './defaults';
 import { createStoreProbeRouter } from './store-pairing';
 import { recordUpload, resolveUploadSessionKey, UploadSessionUnknownError } from './upload-record';
 import { shutdownTelemetry, traceHttpRequest } from './telemetry';
@@ -55,10 +55,7 @@ const redisClient = new IORedis({
   // Pure HTTP imports with autostart explicitly disabled (tests) must not open
   // an unsolicited connection; deployed servers keep the eager connect.
   lazyConnect: process.env.CODEAPI_FILE_SERVER_AUTOSTART === 'false',
-  tls: process.env.REDIS_TLS === 'true' ? {
-    // For self-signed certificates
-    rejectUnauthorized: false
-  } as tls.ConnectionOptions : undefined,
+  tls: redisTls(),
   connectTimeout: 10000,
   ...redisKeepAliveOptions(),
   maxRetriesPerRequest: 3,
@@ -351,9 +348,8 @@ app.use(createHealthRouter({
   isStorageInitialized: () => storageInitialized,
 }));
 
-if (!internalServiceAuthEnabled()) {
-  logger.warn('CODEAPI_INTERNAL_SERVICE_TOKEN is not set; file object routes are unauthenticated');
-}
+// File object routes answer every caller without the internal token.
+checkDefaults({ warn: (message, metadata) => logger.warn(message, metadata), required: [INTERNAL_SERVICE_TOKEN_ENV] });
 
 app.use('/sessions', requireInternalServiceAuth);
 app.use(createStoreProbeRouter(redisClient, (error) => {

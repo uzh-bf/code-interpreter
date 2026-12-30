@@ -20,7 +20,9 @@ computer needs no open port. It runs on macOS and Linux; on Windows, use WSL2.
 
 With `full`, a command can read a file outside the folder and send it over the
 internet. A password in an ordinary file, such as another project's `.env`, is
-not hidden.
+not hidden. Shell start files in your home directory, such as `.zshrc` and
+`.bashrc`, are among the hidden locations, because tokens are often exported
+there.
 
 ```bash
 lc-code status      # is it connected, and what may it do
@@ -63,6 +65,43 @@ Interpreter sandbox, while the optional Docker adapter provides a stronger
 container/NsJail profile. The worker connects outbound to Code API,
 long-polls for assignments, sends them to the local runtime, and returns fenced
 results. The VM does not need an inbound public port.
+
+## What changed in 0.3.0
+
+What you will notice if you run a worker:
+
+- **Pairing over `http://` with another host stops.** `librechat-code pair`
+  needs an `https://` address, or `--allow-http` on a network you trust, such as
+  your own home network. `http://localhost` is unchanged, and a worker that is
+  already paired keeps working with the address it was paired with. Without the
+  code as an argument, `pair` asks for it or reads it from standard input.
+- **`PATH` entries inside a folder are left out.** A worker started with
+  `librechat-code run` drops `PATH` entries that are relative or lead into one of
+  its folders, such as an activated virtualenv in the project, and prints one
+  line that names them. Commands reach those tools by their path, or activate
+  the environment inside the command (`. .venv/bin/activate && pytest`). A
+  worker installed as a service already did this.
+- **More hidden files with Full access.** Commands no longer read shell start
+  files in your home directory (`.bashrc`, `.profile`, `.zshrc`, `.zshenv`,
+  fish's configuration, `.envrc`, `.env` and their siblings), nor the key,
+  password and history files of more tools. The full list is in
+  [`src/host-access.ts`](src/host-access.ts).
+- **Linux without seccomp refuses commands under `restricted`.**
+  `restricted-local` and `full` already did; `trusted-vm` is unchanged.
+
+Also in this version:
+
+- On Linux a command cannot move a workspace's `.git` aside or put another in
+  its place, as on macOS. This holds for the `.git` directory that is there when
+  the worker starts.
+- With a GitHub App and no fixed installation, a folder keeps the repository the
+  worker first saw there. If `origin` names another repository later, commands
+  there get no token until you accept it once with
+  `--github-accept-repository '<folder>=<owner>/<name>'`. The worker prints the
+  finished option. The first start after the update remembers each folder's
+  repository and prints one line. See [GitHub authentication](#github-authentication).
+- A staged file is removed after a refused write, and an import refused for its
+  path answers "invalid path".
 
 ## Internal host file root admission
 
@@ -177,9 +216,17 @@ Hardened deployments use a one-time code instead of copying a long-lived
 worker secret onto the VM. After an administrator creates a code, run:
 
 ```bash
-librechat-code pair https://code.example.com/v1 '<one-time-code>' \
-  --worker-id my-vm
+librechat-code pair https://code.example.com/v1 --worker-id my-vm
 ```
+
+The command asks for the one-time code. In a script, send the code on standard
+input. The code is also accepted as the argument after the URL, which leaves it
+in the process list and the shell history.
+
+Pairing needs an `https://` address. `http://` is accepted for this computer
+(`localhost`, `127.0.0.1`), and for another host only with `--allow-http`, for
+example on your own home network. A worker that is already paired keeps working
+with the address it was paired with.
 
 The CLI generates an Ed25519 key locally and writes its paired identity to
 `~/.config/librechat/code/my-vm.json` with owner-only permissions. The private
@@ -247,6 +294,15 @@ selected. It uses `@anthropic-ai/sandbox-runtime`: Seatbelt on macOS,
 bubblewrap plus seccomp on Linux, and the SRT restricted-account helper on
 Windows. Startup fails before worker registration when the platform or its
 dependencies are unavailable. There is no unsandboxed command fallback.
+On Linux, every policy except `trusted-vm` needs seccomp to keep commands away
+from Unix sockets, and refuses commands where it is unavailable.
+
+A worker started with `librechat-code run` keeps no `PATH` entry that is
+relative or leads into one of its folders, as a worker installed as a service
+already does: the worker and its sandbox start programs by name, and commands
+can write to those folders. It names the entries it leaves out when it starts.
+Commands reach tools there by their path, or by activating the environment
+inside the command, for example `. .venv/bin/activate && pytest`.
 
 The native SRT manager owns process-global policy, proxy, and cleanup state.
 Only one sandbox instance may own a manager, and that instance accepts one
@@ -410,10 +466,33 @@ librechat-code run --worker-dir /path/to/project --allow-workspace-commands
 The private key must be an owner-only regular file outside the workspace. It is
 read only by the trusted worker, which mints and refreshes short-lived
 installation tokens. At startup, the worker binds each explicitly admitted
-workspace root to its Git repository. Commands in those independent roots can
-use simultaneous installations on personal accounts and organizations without
-being restarted or reconfigured, while a command cannot gain access by changing
-its workspace's remote URL. Tokens are scoped and cached per repository.
+workspace root to its Git repository and remembers that binding in its own
+state folder. Commands in those independent roots can use simultaneous
+installations on personal accounts and organizations without being restarted
+or reconfigured. Tokens are scoped and cached per repository.
+
+If a folder's `origin` later names another repository, commands there get no
+GitHub token until you accept that repository once, by name:
+
+```bash
+librechat-code run --github-accept-repository '/path/to/project=owner/new'
+```
+
+`LIBRECHAT_CODE_GITHUB_ACCEPT_REPOSITORY` takes the same value. The worker
+prints the finished option when it starts. A value that names another
+repository than `origin` does accepts nothing, so one left in a service's
+settings does not accept a later change. A folder that had no GitHub `origin`
+when the worker first saw it is remembered that way, and a repository that
+appears there needs the same yes. On another host than github.com the name
+carries the host, as in `git.example.com/owner/new`.
+
+The binding is a file next to the worker's identity file, which sandboxed
+commands can neither read nor write. If it is missing or cannot be read, the
+worker binds each folder anew and says so in one line. Whatever can write the
+worker's own files can change it, such as a command that is not confined to
+its folder, so this rule protects a worker whose commands are sandboxed. With
+`--github-repository-routing checkout` each command follows its own checkout
+and nothing is remembered.
 
 For trusted VMs that intentionally work in multiple Git checkouts beneath one
 admitted root, opt in to `--github-repository-routing checkout` (or
