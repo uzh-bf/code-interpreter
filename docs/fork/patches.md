@@ -1170,7 +1170,7 @@ keep macOS and AWS Lambda jobs behind the manual `full_upstream` option.
 The Linux suites exercise shared worker code, including protocol and
 enrollment. Run package release checks in the Linux Bun job with Node 24.
 
-The separate `code-package.yml` workflow builds and installs the desktop
-distribution only on manual dispatch in this fork. Keep its publication
-guard restricted to upstream. When importing a release, check both workflow
-files for new runner entries and dependencies before accepting the snapshot.
+To check desktop installation, run Code Package manually from `main` with
+the version in `packages/code/package.json` after CI passes on that commit.
+Only upstream can publish the package. When importing a release, check both
+workflow files for new runner entries and dependencies.
