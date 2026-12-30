@@ -32,6 +32,8 @@ concurrency:
 
 jobs:
     pack:
+        # The hosted fork builds from source. Desktop installers are opt-in.
+        if: github.repository != 'uzh-bf/code-interpreter' || github.event_name == 'workflow_dispatch'
         name: Pack Worker
         runs-on: ubuntu-latest
         timeout-minutes: 10

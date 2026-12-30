@@ -14,6 +14,11 @@ on:
     branches: [main, 'sync/**', 'rs/upstream-v1.10.4']
   pull_request:
   workflow_dispatch:
+    inputs:
+      full_upstream:
+        description: Include macOS and AWS Lambda checks on the hosted fork
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -452,7 +457,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, macos-15]
+        runner: ${{ fromJSON((github.repository != 'uzh-bf/code-interpreter' || inputs.full_upstream) && '["ubuntu-latest","macos-15"]' || '["ubuntu-latest"]') }}
     defaults:
       run:
         working-directory: packages/code
@@ -475,10 +480,14 @@ jobs:
             sudo apt-get install -y --no-install-recommends ripgrep
           fi
       - run: npm ci
+      - name: Check worker release guards
+        if: github.repository == 'uzh-bf/code-interpreter' && runner.os == 'Linux'
+        run: node --test ../../scripts/code-package-release.test.mjs
       - name: Tests
         run: npm run test:bun
 
   macos-storage-tests:
+    if: github.repository != 'uzh-bf/code-interpreter' || inputs.full_upstream
     name: macOS Storage ACL Tests
     runs-on: macos-15
     defaults:
@@ -567,6 +576,7 @@ jobs:
           ./dist/secrets-live.test.js
 
   lambda-microvm-provisioning:
+    if: github.repository != 'uzh-bf/code-interpreter' || inputs.full_upstream
     name: Lambda MicroVM Provisioning
     runs-on: ubuntu-latest
     steps:

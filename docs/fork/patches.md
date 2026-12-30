@@ -1162,3 +1162,15 @@ and the separate capture profile continues to consume offline React bundles.
   when checksums are required. CI adds archive verification alongside the
   fork's cancellation and recovery checks. Fork releases remain disabled
   and only upstream can publish the worker package.
+
+## Hosted service CI
+
+The fork builds Linux images from source. In `.github/workflows/ci.yml`,
+keep macOS and AWS Lambda jobs behind the manual `full_upstream` option.
+The Linux suites exercise shared worker code, including protocol and
+enrollment. Run package release checks in the Linux Bun job with Node 24.
+
+The separate `code-package.yml` workflow builds and installs the desktop
+distribution only on manual dispatch in this fork. Keep its publication
+guard restricted to upstream. When importing a release, check both workflow
+files for new runner entries and dependencies before accepting the snapshot.
