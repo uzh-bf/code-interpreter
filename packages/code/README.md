@@ -1,10 +1,59 @@
 # `@librechat/code`
 
-Provider-neutral protocol and worker CLI for attaching a stateful, sandboxed
-code environment to LibreChat Code API.
+Lets LibreChat work on your own computer, inside a sandbox.
 
-Requires Node.js 22.21 or newer. CI tests Node.js 22 and 24; Node.js 20 is
-unsupported.
+```bash
+npm install -g @librechat/code        # or: bun add -g @librechat/code
+lc-code setup https://chat.example.com
+```
+
+Setup asks which folder LibreChat may work in and what it may do there, then
+opens LibreChat for your approval. After that it starts by itself at login. The
+computer needs no open port. It runs on macOS and Linux; on Windows, use WSL2.
+
+| Access | Files | Commands |
+| --- | --- | --- |
+| Look (`read`) | Read the folder | None |
+| Edit (`edit`) | Read and change the folder | None |
+| Edit and run (`run`) | Read and change the folder | Sandboxed: no internet, and your home directory is hidden |
+| Full access (`full`) | Read and change the folder | Sandboxed: internet, and read access to the rest of the disk except [known credential locations](src/host-access.ts). They still write only to the folder |
+
+With `full`, a command can read a file outside the folder and send it over the
+internet. A password in an ordinary file, such as another project's `.env`, is
+not hidden. Shell start files in your home directory, such as `.zshrc` and
+`.bashrc`, are among the hidden locations, because tokens are often exported
+there.
+
+```bash
+lc-code status      # is it connected, and what may it do
+lc-code access run  # change the access level, without a new approval
+lc-code uninstall   # disconnect; removes the service, the key and the settings
+```
+
+LibreChat waits ten minutes for your approval. If that time runs out, or the
+setup was denied, run the same setup command again: it starts a new one.
+
+The one-command form needs browser approval. LibreChat releases after v0.9.0-rc1
+offer it by default where people may connect their own computers; v0.9.0-rc1 needs
+`browserSetup` in `librechat.yaml`. Without it, add the machine under
+Settings > Data controls > Code execution > Code environments and use the pairing code
+it shows: `lc-code setup --url <url> --worker-id <id>`.
+
+This package is also the provider-neutral protocol and worker for attaching a
+stateful, sandboxed code environment to LibreChat Code API.
+
+Requires Node.js 22.21 or newer, or Bun 1.5 or newer. CI tests Node.js 22 and 24
+and Bun 1.5; Node.js 20 is unsupported. `lc-code` starts on Node.js when a
+supported version is on `PATH`, and on Bun otherwise.
+
+On Bun, start the worker with `lc-code`, not `bun dist/cli.js`: the command turns
+off the `bunfig.toml` and `.env` files Bun would otherwise load from the working
+directory, which may be a project that commands can write.
+
+Bun on Linux, and pnpm, hard link installed packages to a shared cache, so a project
+that uses the same version of a dependency holds the same file as the worker.
+`lc-code` replaces such files with private copies each time it starts. After you
+upgrade the package, restart the worker before it runs more commands.
 
 For a complete machine setup and operations guide, see the
 [self-hosted worker runbook](../../docs/remote-bridge/worker-runbook.md).
@@ -16,6 +65,69 @@ Interpreter sandbox, while the optional Docker adapter provides a stronger
 container/NsJail profile. The worker connects outbound to Code API,
 long-polls for assignments, sends them to the local runtime, and returns fenced
 results. The VM does not need an inbound public port.
+
+## What changed in 0.3.0
+
+What you will notice if you run a worker:
+
+- **Pairing over `http://` with another host stops.** `librechat-code pair`
+  needs an `https://` address, or `--allow-http` on a network you trust, such as
+  your own home network. `http://localhost` is unchanged, and a worker that is
+  already paired keeps working with the address it was paired with. Without the
+  code as an argument, `pair` asks for it or reads it from standard input.
+- **`PATH` entries inside a folder are left out.** A worker started with
+  `librechat-code run` drops `PATH` entries that are relative or lead into one of
+  its folders, such as an activated virtualenv in the project, and prints one
+  line that names them. Commands reach those tools by their path, or activate
+  the environment inside the command (`. .venv/bin/activate && pytest`). A
+  worker installed as a service already did this.
+- **More hidden files with Full access.** Commands no longer read shell start
+  files in your home directory (`.bashrc`, `.profile`, `.zshrc`, `.zshenv`,
+  fish's configuration, `.envrc`, `.env` and their siblings), nor the key,
+  password and history files of more tools. The full list is in
+  [`src/host-access.ts`](src/host-access.ts).
+- **Linux without seccomp refuses commands under `restricted`.**
+  `restricted-local` and `full` already did; `trusted-vm` is unchanged.
+
+Also in this version:
+
+- On Linux a command cannot move a workspace's `.git` aside or put another in
+  its place, as on macOS. This holds for the `.git` directory that is there when
+  the worker starts.
+- With a GitHub App and no fixed installation, a folder keeps the repository the
+  worker first saw there. If `origin` names another repository later, commands
+  there get no token until you accept it once with
+  `--github-accept-repository '<folder>=<owner>/<name>'`. The worker prints the
+  finished option. The first start after the update remembers each folder's
+  repository and prints one line. See [GitHub authentication](#github-authentication).
+- A staged file is removed after a refused write, and an import refused for its
+  path answers "invalid path".
+
+## Internal host file root admission
+
+Trusted in-process callers may pass `admitRoot` to `LocalWorkspaceTools.create`.
+Every registered root then needs a supplied identity (canonical path, device,
+and inode) that matches the directory and can be opened by the host file tools.
+The policy receives a frozen copy of that verified identity. Registration
+awaits an explicit `true` and rechecks the path and identity after the policy
+returns. Missing or invalid identity, denial, or a policy error fails creation
+with `REGISTRATION_INVALID` (`Invalid workspace registration`); policy details
+are not forwarded. Omitting the policy preserves existing registration behavior.
+
+The linked-worktree and conversation-instance factories accept the same check as
+`admitFileRoot` on a source. It runs on the resolved worktree when its host file
+executor is constructed. Cached registrations (including failures) are reused
+until rebuilt; this is not a live policy or revocation check. Checkout delegates
+keep their own registration, including source instruction reads. Worktree
+provisioning, setup, and credential routing are not gated by this hook. Native
+commands require their own admission: linked-worktree commands use a separate
+factory. Conversation commands await file registration, but their setup can run
+before it.
+
+This hook does not change CLI options, configuration, or capabilities. The root
+identity check does not verify mount topology. Callers whose policy depends on
+mount topology must keep it stable or pin it independently for the lifetime of
+the registration; this hook is not an isolation boundary for changing mounts.
 
 ## Inspect local projects
 
@@ -104,9 +216,17 @@ Hardened deployments use a one-time code instead of copying a long-lived
 worker secret onto the VM. After an administrator creates a code, run:
 
 ```bash
-librechat-code pair https://code.example.com/v1 '<one-time-code>' \
-  --worker-id my-vm
+librechat-code pair https://code.example.com/v1 --worker-id my-vm
 ```
+
+The command asks for the one-time code. In a script, send the code on standard
+input. The code is also accepted as the argument after the URL, which leaves it
+in the process list and the shell history.
+
+Pairing needs an `https://` address. `http://` is accepted for this computer
+(`localhost`, `127.0.0.1`), and for another host only with `--allow-http`, for
+example on your own home network. A worker that is already paired keeps working
+with the address it was paired with.
 
 The CLI generates an Ed25519 key locally and writes its paired identity to
 `~/.config/librechat/code/my-vm.json` with owner-only permissions. The private
@@ -174,6 +294,15 @@ selected. It uses `@anthropic-ai/sandbox-runtime`: Seatbelt on macOS,
 bubblewrap plus seccomp on Linux, and the SRT restricted-account helper on
 Windows. Startup fails before worker registration when the platform or its
 dependencies are unavailable. There is no unsandboxed command fallback.
+On Linux, every policy except `trusted-vm` needs seccomp to keep commands away
+from Unix sockets, and refuses commands where it is unavailable.
+
+A worker started with `librechat-code run` keeps no `PATH` entry that is
+relative or leads into one of its folders, as a worker installed as a service
+already does: the worker and its sandbox start programs by name, and commands
+can write to those folders. It names the entries it leaves out when it starts.
+Commands reach tools there by their path, or by activating the environment
+inside the command, for example `. .venv/bin/activate && pytest`.
 
 The native SRT manager owns process-global policy, proxy, and cleanup state.
 Only one sandbox instance may own a manager, and that instance accepts one
@@ -185,9 +314,9 @@ native workspaces need separate worker processes, not multiple instances of
 the default manager in one process. This lifecycle guard does not enable
 parallel assignments on a single bridge worker.
 
-The CLI hosts the native manager in a persistent, dedicated Node executor
-process. It does not inherit the bridge credential, arbitrary host environment,
-or Node loader/debugger options. Workspace policy and per-command masked
+The CLI hosts the native manager in a persistent, dedicated executor process
+on the same runtime. It does not inherit the bridge credential, arbitrary host
+environment, or runtime loader/debugger options. Workspace policy and per-command masked
 credentials travel over private parent/child IPC, never command-line arguments.
 The bridge retains pairing and GitHub App identity management. Cancellation is
 addressed to the active command; executor loss after dispatch is treated as an
@@ -224,7 +353,8 @@ SRT with:
   next time Git runs in the checkout;
 - `LIBRECHAT_CODE_*` and nonessential inherited environment variables removed;
 - network egress denied by default, local binding denied, and Unix sockets
-  denied; and
+  denied, unless the operator selects another
+  [command policy preset](#command-policy-presets); and
 - bounded time and aggregate output, with best-effort process-group termination
   on cancellation, timeout, and completion.
 
@@ -294,7 +424,7 @@ SRT scratch root, exposed to code as `LIBRECHAT_CODE_DATA_DIR`. That directory
 is removed after every iteration and is never placed in the repository.
 
 Replay probes run against a disposable copy-on-write snapshot with network and
-socket access denied, including under `trusted-vm`. External effects must not
+socket access denied, whatever the command policy preset. External effects must not
 repeat while discovering pending tools. Use registered tools for network-dependent
 replay control flow; the final commit pass runs once under the configured policy.
 Each probe's SRT proxy session is revoked before restoring the commit policy;
@@ -336,10 +466,33 @@ librechat-code run --worker-dir /path/to/project --allow-workspace-commands
 The private key must be an owner-only regular file outside the workspace. It is
 read only by the trusted worker, which mints and refreshes short-lived
 installation tokens. At startup, the worker binds each explicitly admitted
-workspace root to its Git repository. Commands in those independent roots can
-use simultaneous installations on personal accounts and organizations without
-being restarted or reconfigured, while a command cannot gain access by changing
-its workspace's remote URL. Tokens are scoped and cached per repository.
+workspace root to its Git repository and remembers that binding in its own
+state folder. Commands in those independent roots can use simultaneous
+installations on personal accounts and organizations without being restarted
+or reconfigured. Tokens are scoped and cached per repository.
+
+If a folder's `origin` later names another repository, commands there get no
+GitHub token until you accept that repository once, by name:
+
+```bash
+librechat-code run --github-accept-repository '/path/to/project=owner/new'
+```
+
+`LIBRECHAT_CODE_GITHUB_ACCEPT_REPOSITORY` takes the same value. The worker
+prints the finished option when it starts. A value that names another
+repository than `origin` does accepts nothing, so one left in a service's
+settings does not accept a later change. A folder that had no GitHub `origin`
+when the worker first saw it is remembered that way, and a repository that
+appears there needs the same yes. On another host than github.com the name
+carries the host, as in `git.example.com/owner/new`.
+
+The binding is a file next to the worker's identity file, which sandboxed
+commands can neither read nor write. If it is missing or cannot be read, the
+worker binds each folder anew and says so in one line. Whatever can write the
+worker's own files can change it, such as a command that is not confined to
+its folder, so this rule protects a worker whose commands are sandboxed. With
+`--github-repository-routing checkout` each command follows its own checkout
+and nothing is remembered.
 
 For trusted VMs that intentionally work in multiple Git checkouts beneath one
 admitted root, opt in to `--github-repository-routing checkout` (or
@@ -385,8 +538,16 @@ commands receive the same installation scope through `GH_TOKEN` (or
 standard Git LFS filters; hosts using LFS must install `git-lfs`, and checkout
 fails instead of silently leaving pointer files when it is unavailable.
 SRT replaces each real credential with a sentinel inside the sandbox and
-substitutes the real value in its host proxy only for the corresponding Git or
-GitHub API host. TLS termination is enabled for that substitution. The worker
+substitutes the real value in its host proxy only in request headers, and only
+for the corresponding Git or GitHub API host. Request bodies are forwarded
+unchanged. On GitHub.com, the CLI token is also substituted for the exact
+`uploads.github.com` host used by native issue and PR attachments. This does not
+authorize credential injection into arbitrary GitHub subdomains or asset-storage
+hosts. Use a GitHub CLI version that supports `--attach`; GitHub still decides
+whether the credential has permission to upload, including which GitHub Apps it
+accepts. Enterprise host substitution is unchanged.
+
+TLS termination is enabled for that substitution. The worker
 restores the parent environment immediately after constructing the sandbox
 command; it never writes credentials into the repository, a remote URL, Git
 config, or the GitHub CLI credential store.
@@ -413,6 +574,71 @@ LIBRECHAT_CODE_COMMAND_SANDBOX=native-srt librechat-code run \
   --worker-dir /path/to/project --allow-workspace-commands
 ```
 
+### Command policy presets
+
+The operator picks one preset per worker with `--command-policy-preset` or
+`LIBRECHAT_CODE_COMMAND_POLICY_PRESET`. Keep the default, `restricted`, unless
+commands must run a local server or a tool that talks to itself over a socket.
+Choose `restricted-local` for that on a personal or shared Mac: outbound traffic
+stays on the allowlist. Choose `trusted-vm` only when the machine itself is the
+security boundary. `full` is the "Full access" level of `lc-code setup`, for a
+personal computer whose owner wants commands to work as they do in a terminal.
+
+| | `restricted` | `restricted-local` | `full` | `trusted-vm` |
+|---|---|---|---|---|
+| Read outside the workspace | home directory hidden | home directory hidden | all but [credential locations](src/host-access.ts) | home directory hidden |
+| Outbound | allowlist | allowlist | any, except cloud metadata and the host's own loopback through the proxy | any destination |
+| Listen on a TCP or UDP port (macOS) | no | yes, on any interface | yes, on any interface | yes |
+| Connect to loopback services of the host (macOS) | no | yes | yes | yes |
+| Unix sockets (macOS) | none | workspace and scratch directory | workspace and scratch directory | all |
+| Unix sockets (Linux) | none | none | none | all |
+
+A worker that does not know a preset name refuses to start. The preset is part of
+the worker policy digest, and the worker advertises
+`anthropic-srt:<preset>` for every preset but `restricted` unless an operator
+supplied a custom sandbox profile label.
+
+### Local development on a personal Mac
+
+```bash
+librechat-code run \
+  --worker-dir /path/to/project \
+  --allow-workspace-writes \
+  --allow-workspace-commands \
+  --command-policy-preset restricted-local
+```
+
+`restricted-local` lets a command start a preview server, connect to it, and use
+Unix sockets below the workspace or `$TMPDIR`. Container engine, SSH agent and
+other host sockets outside those two directories stay unreachable, also through a
+symlink. Both grants are Seatbelt rules, so on Linux and Windows the preset adds
+nothing to `restricted`, and the worker prints a notice. Linux commands already
+have a private loopback interface under every preset, and seccomp cannot filter a
+Unix socket by path, so all of them stay blocked there.
+
+Local ports are not scoped the way sockets are. Read
+[what a local listener exposes](../../docs/SECURITY-MAINTENANCE.md#byom-worker-command-policies)
+before choosing this preset on a machine that runs other services.
+
+Many programs refuse a socket path over 103 bytes on macOS, and `$TMPDIR` already
+uses about 80, so give sockets short names.
+
+SRT denies the Mach service Chromium uses to start its helper processes, under
+every preset. On macOS run Playwright's bundled headless shell in one process and
+without its own sandbox, which cannot nest:
+
+```js
+chromium.launchPersistentContext(`${process.env.TMPDIR}/profile`, {
+  chromiumSandbox: false,
+  args: ['--single-process', '--no-zygote'],
+});
+```
+
+Full Chrome or Chromium (`channel: 'chromium'`, `channel: 'chrome'`) does not
+start. On Linux the headless shell also runs without `args`. Chromium does not
+support single-process mode for general browsing; use it for screenshots and
+checks of a local page. Tested with Playwright 1.62.
+
 ### Trusted VM command policy
 
 The native SRT backend can be made intentionally permissive when the selected
@@ -430,13 +656,8 @@ librechat-code run \
   --command-policy-preset trusted-vm
 ```
 
-`LIBRECHAT_CODE_COMMAND_POLICY_PRESET=trusted-vm` is the environment equivalent.
-The default is `restricted`, which preserves the default-deny network policy.
 The preset configures `native-srt`; it is not an unsandboxed host-shell
-backend. It is rejected unless native workspace commands are enabled. Its
-normalized effective controls are included in the worker policy digest, and
-the worker advertises `anthropic-srt:trusted-vm` unless an operator supplied a
-custom sandbox profile label.
+backend. It is rejected unless native workspace commands are enabled.
 
 Treat this preset as delegation to the machine's outer security controls. Any
 outbound destination can receive workspace data, local listeners can accept
@@ -633,10 +854,13 @@ and server negotiate `create` in `writeFileModes`.
 `write_file` and `import_file` create missing parent directories one level at
 a time through `mkdirat` on a held root descriptor, so a swapped symlink cannot
 redirect them outside the root. Selected projects, linked-worktree lanes and
-conversation worktrees hold that descriptor for every request; a root
-registered by path alone (`--worker-dir`, `--workspace`, `--environment`) holds
-one for just the write or import whose parent is missing. A root the worker
-cannot hold by descriptor is never advertised `import_file`.
+conversation worktrees hold the descriptor captured when they were selected. A
+root registered by path alone (`--worker-dir`, `--workspace`, `--environment`)
+is captured and held for each request, so every request on a folder runs under
+a held descriptor and the root follows a folder the operator replaces between
+requests. On a host where a root cannot be held by descriptor, the worker says
+so at startup, checks that root's paths by name, and never advertises
+`import_file` for it.
 
 `import_file` copies one stored chat upload into a writable workspace as a
 binary-safe file. It is on by default whenever the worker can perform it:
@@ -787,6 +1011,11 @@ once (unless negotiated `replaceAll` selects every non-overlapping match) and
 reject if the file changes before commit. Intermediate replacements are bounded
 before construction, including `replaceAll`; these operations do not create
 directories or execute commands.
+`write_file`, `edit_file` and `preview_edit` refuse a path with a `.git`
+segment, as requested or as resolved, the rule `import_file` has: Git metadata
+changes through git commands. Under a held root the rule also applies to the
+directory a write, edit or import really uses, whatever the path leads to at
+that moment. Reading it stays allowed.
 
 Register one directory already present on the worker machine with the
 worker-directory option:
@@ -859,7 +1088,8 @@ librechat-code run \
 
 Slots are per machine, not a fleet-wide execution limit. A busy machine does not
 consume another machine's slots. Requests for the same root remain serialized,
-including commands started through background tools. Independent checkouts can
+except a command the caller marks detached (see
+[Detached commands](#detached-commands)). Independent checkouts can
 use different slots; selecting subdirectories beneath one registered parent root
 does not create separate scheduling boundaries.
 
@@ -943,7 +1173,26 @@ worktree. Sibling lanes run concurrently up to the negotiated slot count. A
 lane and its checkout never run at the same time: requests without a
 `worktree`, including `git worktree add` or `remove` run at the root, wait for
 every lane beneath the checkout, and a waiting root request holds back newer
-lanes so it cannot be starved.
+lanes so it cannot be starved. For immediate removal on Linux, run the
+standalone `git worktree remove .worktrees/<name>` from the checkout root.
+Git checks the worktree in the sandbox. If Git removes the checkout but hits a
+read-only metadata mount, the worker finishes removing the verified leftover
+files while holding the lane reservation.
+
+Other forms cannot finish there. A chained `git worktree remove … && git
+worktree prune`, or a `git worktree add -b <branch> … origin/<base>` that
+records upstream tracking in `.git/config`, fails on the read-only mount. When
+a command exits non-zero with `Device or resource busy` on a `.git/worktrees`
+path, or cannot write or lock a `.git` config file, the worker appends a
+`Hint:` line to stderr. It names the supported way: `remove_worktree` or
+`create_worktree` where the workspace offers them, the standalone removal
+above where the worker finishes it, or `--no-track`. A lane command that fails
+to resolve Node modules, in a lane that has a `package.json` but no
+`node_modules`, gets a hint to install dependencies in the lane (with the
+command its lockfile implies) or to run from the checkout root. Nothing is
+installed automatically. Hints stay within the request's output budget. To make
+room, bytes are dropped from the head of stdout and then of stderr, and the
+result is marked truncated.
 
 Before admission the worker verifies, without running Git, that the directory
 is a real linked worktree of that checkout: no symlinks on the path, a `.git`
@@ -996,7 +1245,7 @@ with support for `workspaceScopes` before enabling lanes on a worker.
 Nothing else removes a task's worktree once its work is pushed, and each one
 keeps its own dependencies and build output. A worker with lanes therefore
 retires stale ones itself, with no configuration: a pass runs two minutes after
-startup and every six hours after that, sooner while a backlog remains, and
+startup and every hour on Linux (every six hours elsewhere), sooner while a backlog remains, and
 also before managed environment setup would be deferred for low disk space.
 Passes run in the background and never overlap. Only an actual removal holds
 back requests, and only those for that lane or its checkout.
@@ -1044,6 +1293,18 @@ cannot hide the rest. Each pass logs one summary line, for example
 about 4.1 GiB`; set `LIBRECHAT_CODE_LOG_LEVEL=debug` to log every kept worktree
 and its reason.
 
+On Linux, a pass also reclaims ignored dependency and build directories while
+the checkout filesystem is at least 85% full. For that pass, it considers
+worktrees idle for at least a day that otherwise satisfy the safety checks
+above. It uses the latest recorded HEAD reflog event instead of the reflog or
+metadata directory mtime, which background Git maintenance can refresh. The
+pressure pass keeps
+the worktree, branch, Git metadata and files outside the generated directories.
+It skips symlinked directories and any directory containing a mount. Git keeps
+tracked files, unignored files and nested repositories. Reinstall dependencies
+or rebuild when returning to a cleaned worktree. Pass summaries report how
+many worktrees had build artifacts reclaimed.
+
 Pass `--no-worktree-retirement` or set `LIBRECHAT_CODE_WORKTREE_RETIREMENT=false`
 to disable retirement. Change the idle threshold with `--worktree-idle-days <n>`
 or `LIBRECHAT_CODE_WORKTREE_IDLE_DAYS=<n>` (1 to 3650 days).
@@ -1073,6 +1334,102 @@ retain the selected root's sandbox boundary, not a shared parent-directory grant
 The `LIBRECHAT_CODE_WORKSPACE_QUARANTINE_FILE` single-file override is rejected
 when multiple roots are configured; unset it to use separate root-derived markers.
 
+#### Detached commands
+
+A long test or build started in the background would otherwise hold its root,
+checkout or lane for its whole run, and every later read, edit or command there
+would queue behind it. A caller can instead mark an `execute_command` request
+`detached: true`. A detached command still takes one slot, but it does not hold
+its worktree: other operations in that worktree, its checkout and its lanes are
+admitted and run while it runs, and it is admitted while they run. Its timeout,
+output, cancellation, settlement and result are those of any other command.
+
+Nothing serializes a detached command with the work beside it, so the caller is
+responsible for choosing commands that tolerate concurrent edits, such as a test
+run or a build, rather than a formatter or a `git` operation that rewrites the
+tree.
+
+The feature is on by default wherever it can hold: Code API offers it when
+`CODEAPI_BRIDGE_MAX_WORKSPACE_LEASE_SLOTS` is above 1, and a worker advertises
+`commandFeatures: ['detached']` when it runs native-srt commands with
+`--workspace-lease-slots` above 1 and Code API offered it. LibreChat reads the
+advertisement from the worker status and sends `detached` only then; a request
+that carries it for a worker that does not advertise it is refused, never run
+serialized. Set `CODEAPI_BRIDGE_DETACHED_COMMANDS=false` on every Code API
+replica, or start the worker with `--no-detached-commands`
+(`LIBRECHAT_CODE_DETACHED_COMMANDS=false`), to opt out. An older Code API never
+offers the feature and an older worker never advertises it, so either side can
+be upgraded first.
+
+- Detached commands may hold at most one slot fewer than the negotiated count,
+  so one slot always remains for other work. Further detached commands wait
+  without holding back the requests queued behind them.
+- Each detached command runs in its own SRT executor for the same root, with
+  the root's sandbox policy, created for the command and closed after it. It
+  counts toward the executor bound, and it never shares the root's own executor,
+  scratch directory or credentials.
+- Each detached command arms its own durable marker in a `.detached` directory
+  beside its worktree's quarantine marker, and clears it after settlement. If the
+  worker stops while one runs, or one ends ambiguously, the marker stays and the
+  worktree is quarantined exactly as for any other uncertain mutation. A detached
+  command also refuses to start in a quarantined worktree.
+  `clear-workspace-quarantine` removes these markers together with the worktree's
+  own, and `--reset-workspace-quarantine` refuses while any remain.
+- A detached command has no server-side fence on its worktree. Its own fence, and
+  the receipt left if it is quarantined, expire with the request's outcome instead
+  of waiting for a reset.
+
+#### Command secrets
+
+An `execute_command` request can carry `secrets`: named values the command may
+use without reading them. The command finds a placeholder in the environment
+variable of that name. When a request of the command goes to one of the secret's
+hosts, the sandbox's proxy on the worker's machine puts the value into its
+headers in place of the placeholder.
+
+```sh
+curl -H "Authorization: Bearer $SHOP_KEY" https://api.example.com/orders
+```
+
+The caller seals the values for one worker process and one command with
+`sealCommandSecrets` from `@librechat/code/secrets`. The worker makes a new key
+pair at each start, keeps the private half in memory and announces the public
+half as `commandSecrets.publicKey` in its capabilities, which the worker status
+returns. Code API stores and forwards the sealed form only.
+
+- A sealed form is valid for one worker start, one request and exactly its
+  command, working directory, workspace and lane, until its expiry of at most 24
+  hours. Anything else is refused with `SECRETS_UNAVAILABLE` before the command
+  starts, and the worktree is not quarantined. After a worker restart, read the
+  new key from the status and seal again under a new request ID.
+- A name has capital letters, digits and `_`. Names that the worker, the shell,
+  the proxy, certificates or a program loader use are refused, such as `PATH`,
+  `HTTPS_PROXY`, `LD_PRELOAD` or any that starts with `GIT_`, `GH_` or
+  `LIBRECHAT_CODE_`.
+- Each secret names its hosts exactly: no wildcard, port, IP address or local
+  name. A host here does not open the network: the worker's own domain and
+  command policy decides what a command can reach.
+- A value is 8 to 8,192 printable ASCII characters. It is sent in headers only.
+  It is replaced by `[secret]` where it appears in the command's output, as it is
+  or escaped for JSON or a URL.
+- An executor starts its sandbox session again whenever the set of secrets
+  changes, also from some to none. Commands with the same set follow each other
+  without that. A detached command has an executor of its own.
+- While a command has secrets, the sandbox's proxy ends TLS, as it does for
+  GitHub sign-in. Programs find its certificate through the usual variables, such
+  as `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS`. Apple's own Python 3.9 does not
+  read `SSL_CERT_FILE`: pass the file to `ssl.create_default_context(cafile=...)`
+  there or use another Python.
+- Programmatic executions carry no secrets: the variables are not set there.
+
+The feature is on by default for native-srt commands on Linux and macOS. It is
+not available with a Docker or custom endpoint sandbox or on native Windows. Set
+`CODEAPI_BRIDGE_COMMAND_SECRETS=false` on every Code API replica, or start the
+worker with `--no-command-secrets` (`LIBRECHAT_CODE_COMMAND_SECRETS=false`), to
+opt out. A worker announces its key only to a Code API that offers the feature,
+and a request with `secrets` for a worker without a key is refused, so either
+side can be upgraded first.
+
 `LIBRECHAT_CODE_WORKSPACE_LEASE_SLOTS` is the equivalent worker setting. Both
 ceilings must be integers from 1 to 8; the lower ceiling wins. An older Code API
 without the negotiation receipt keeps the worker on the serial protocol. Deploy
@@ -1081,7 +1438,7 @@ change while work is active fails closed; stop and drain the worker before
 changing it.
 
 Different roots can run concurrently; requests targeting the **same root remain
-serialized**, even across chats or agents. This is root-level exclusion, not
+serialized**, even across chats or agents, apart from detached commands. This is root-level exclusion, not
 file-level locking. Assign separate project/worktree roots for independent work.
 The admission queue remains bounded at 32 requests per worker. An idle SRT process
 cache is bounded by the local slot setting and evicts only idle executors. Runtime
@@ -1158,6 +1515,52 @@ inspect the workspace before running `librechat-code clear-workspace-quarantine
 deployment and identity configuration. Only use the separate
 `--reset-workspace-quarantine <environment-name>` run option afterward if a server
 fence also needs clearing. Only successful setup automatically clears its marker.
+
+### Command resources
+
+Each `execute_command` result can say what the command used, so a caller can tell
+a memory kill from any other `SIGKILL` and see how long a timed out command ran:
+
+```json
+{ "resources": { "durationMs": 4210, "cpuMs": 3890, "peakMemoryBytes": 3328599654, "oomKilled": true } }
+```
+
+Every field is optional, and a field the worker cannot measure is left out, never
+estimated.
+
+- `durationMs` is the wall time from spawn to exit, on every platform.
+- `peakMemoryBytes` and `cpuMs` are Linux only. The worker reads the command's
+  process tree from procfs after 100, 200, 400 and 800 ms and then once a
+  second, never sooner than fifty times what the previous reading cost, and
+  stops when the command exits. Both are the highest reading, so they are lower
+  bounds: a spike between readings is missed, memory shared between processes is
+  counted once for each, and CPU time of a process that was gone before a reading
+  is counted only if its parent had already reaped it. A command that ends before
+  the first reading reports neither.
+- `oomKilled` is Linux only. It is `true` when the kernel's out-of-memory kill
+  counter (`oom_kill` in `/proc/vmstat`) rose while the command ran and the
+  command ended by a `SIGKILL` the worker did not send, either as its signal or
+  as exit code 137; `false` when the counter did not move; and absent when the
+  counter cannot be read, or moved while the command ended some other way. The
+  counter is host-wide, so a kill elsewhere on the machine that coincides with an
+  unrelated `SIGKILL` of the command is attributed to it, and a kill of one
+  process inside a command that then carried on and exited by itself is not
+  reported. No memory limit or cgroup is added to the command.
+- macOS and Windows report `durationMs` alone.
+
+The feature is on by default. Code API offers it as the `resources` command
+result feature, a worker running native-srt commands advertises it only when
+offered, and a result reaches a caller with `resources` only when that caller
+sends `X-LibreChat-Workspace-Result-Features: resources`; Code API logs the
+figures on its completion line either way. Set
+`CODEAPI_BRIDGE_COMMAND_RESOURCES=false` on every Code API replica, or start the
+worker with `--no-command-resources` (`LIBRECHAT_CODE_COMMAND_RESOURCES=false`),
+to opt out; an opted-out worker does not measure at all. An older Code API never
+offers the feature, an older worker never advertises it and an older caller never
+asks for it, so any of the three can be upgraded first. The worker sends the
+figures beside the result on its settlement, not inside it, so while Code API
+replicas of both versions serve one worker, a replica that predates the field
+still accepts the result and simply leaves the figures out.
 
 ## Reusing a prepared checkout
 

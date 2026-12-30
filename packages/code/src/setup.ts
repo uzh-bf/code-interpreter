@@ -29,6 +29,7 @@ export interface SetupWorkerOptions {
   workspaceDirectory?: string;
   allowWorkspaceWrites: boolean;
   allowWorkspaceCommands: boolean;
+  commandPolicy?: WorkerProfile['commandPolicy'];
   signal?: AbortSignal;
 }
 
@@ -149,6 +150,7 @@ export async function setupWorker(
         : { type: 'directory', path: workspaceDirectory },
     allowWorkspaceWrites: options.allowWorkspaceWrites,
     allowWorkspaceCommands: options.allowWorkspaceCommands,
+    ...(options.commandPolicy ? { commandPolicy: options.commandPolicy } : {}),
   };
   if (profile.allowWorkspaceCommands)
     await (dependencies.checkCommands ?? checkSetupCommands)();
@@ -228,6 +230,7 @@ export async function profileRunConfiguration(
     ([key, value]) =>
       key.startsWith('LIBRECHAT_CODE_') &&
       key !== 'LIBRECHAT_CODE_PROFILE_FILE' &&
+      key !== 'LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS' &&
       value?.trim(),
   );
   if (legacyConfiguration) {
@@ -242,13 +245,21 @@ export async function profileRunConfiguration(
   if (!profile) {
     if (profilePath)
       throw new Error(
-        'Saved profile not found; run librechat-code setup first',
+        'Saved profile not found; run lc-code setup first',
       );
     return { args };
   }
-  if (args.length)
+  const instructionOptions = args.filter(
+    arg =>
+      arg === '--no-repository-instructions' || arg === '--repository-instructions',
+  );
+  if (args.length !== instructionOptions.length)
     throw new Error(
       'Saved profiles cannot be combined with run options; use a separate profile or the existing environment-variable configuration',
     );
-  return { profilePath: path, profile, args: workerProfileArguments(profile) };
+  return {
+    profilePath: path,
+    profile,
+    args: [...workerProfileArguments(profile), ...instructionOptions],
+  };
 }

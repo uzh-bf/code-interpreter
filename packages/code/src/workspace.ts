@@ -1,10 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { deferWorkspaceRootCleanup, holdsWorkspaceRoot, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink, spawn, withWorkspaceRoot, WorkspaceRootAccessError } from './root-access.js';
+import { currentPath, deferWorkspaceRootCleanup, guardGitMetadata, holdsWorkspaceRoot, link, lstat, mkdir, open, realpath, rename, rmdir, stat, unlink, spawn, withWorkspaceRoot, WorkspaceGitMetadataError, WorkspaceRootAccessError, WorkspaceRootEscapeError } from './root-access.js';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import type { FileHandle } from 'node:fs/promises';
 import type { CommandFailureDiagnostic } from './command-diagnostics.js';
+import type { CommandSecret } from './secrets-protocol.js';
 import { captureWorkspaceRootIdentity, matchesWorkspaceRoot } from './root-identity.js';
 import type { WorkspaceRootIdentity } from './root-identity.js';
 
@@ -17,10 +18,12 @@ import {
   BRIDGE_WORKSPACE_SEARCH_MAX_RESULTS,
   BRIDGE_WORKSPACE_SEARCH_TEXT_MAX_LENGTH,
   comparePortableRelativePaths,
+  isDotGitPathSegment,
   isSafePortableRelativePath,
   isWorkspaceImportFilePath,
   isValidBridgeWorkspaceToolCapabilities,
   isWorkspaceToolRequest,
+  isMeasuredWorkspaceToolResult,
   isWorkspaceToolResult,
   WORKSPACE_EDIT_FILE_FEATURES,
   workspaceEditRequestReportsMatches,
@@ -107,9 +110,19 @@ export interface WorkspaceFileImporter {
   availableBytes(directory: string): Promise<number>;
 }
 
+/**
+ * Trusted, registration-time check of a verified canonical root. Only `true`
+ * admits it. This does not pin mount topology or recheck it during requests.
+ */
+export type WorkspaceRootAdmissionPolicy = (
+  identity: Readonly<WorkspaceRootIdentity>,
+) => boolean | Promise<boolean>;
+
 export interface LocalWorkspaceToolsOptions {
   workspaces: LocalWorkspaceConfig[];
   repositoryInstructions?: boolean;
+  /** Requires a supplied identity on every root; not a protocol or CLI option. */
+  admitRoot?: WorkspaceRootAdmissionPolicy;
   /** Enables `import_file` on writable workspaces. */
   importer?: WorkspaceFileImporter;
 }
@@ -124,8 +137,15 @@ export interface WorkspaceToolExecutor {
   execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
-    /** Local epoch ms after which the worker aborts this execution. Advisory work must finish well before it. */
-    context?: { deadlineAtMs?: number },
+    context?: {
+      /** Local epoch ms after which the worker aborts this execution. Advisory work must finish well before it. */
+      deadlineAtMs?: number;
+      commandDeadlineAtMs?: number;
+      /** Values the worker opened for this command. */
+      secrets?: readonly CommandSecret[];
+      /** Trusted lease context only; absent for unscoped or non-create requests. */
+      worktreeOwnerScope?: string;
+    },
   ): Promise<WorkspaceToolResult>;
 }
 
@@ -143,7 +163,15 @@ export interface WorkspaceCommandSandbox {
   execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
+    context?: WorkspaceCommandContext,
   ): Promise<unknown>;
+}
+
+/** What the worker decided for one command, beside the request itself. */
+export interface WorkspaceCommandContext {
+  commandDeadlineAtMs?: number;
+  /** Values the command may use through placeholders. Never part of a request, result or log. */
+  secrets?: readonly CommandSecret[];
 }
 
 export interface SandboxWorkspaceToolsOptions {
@@ -153,6 +181,12 @@ export interface SandboxWorkspaceToolsOptions {
   commandWorkspaces: string[];
   /** Optional execution-scoped languages supplied by the same command sandbox. */
   programmaticLanguages?: BridgeWorkspaceToolCapabilities['programmaticLanguages'];
+  /** Command request features the command sandbox itself can honor. */
+  commandFeatures?: BridgeWorkspaceToolCapabilities['commandFeatures'];
+  /** Set when the command sandbox can give commands the use of sealed values. */
+  commandSecrets?: BridgeWorkspaceToolCapabilities['commandSecrets'];
+  /** Command result fields the command sandbox itself produces. */
+  commandResultFeatures?: BridgeWorkspaceToolCapabilities['commandResultFeatures'];
 }
 
 const MAX_SEARCH_CANDIDATE_BYTES = 1024 * 1024;
@@ -227,7 +261,7 @@ export class WorkspaceToolError extends Error {
     public readonly mutationMayHaveCommitted = false,
     /** Retain the durable mutation guard when process or write settlement is uncertain. */
     public readonly requiresQuarantine = mutationMayHaveCommitted,
-    /** Worker-local diagnostic metadata; never serialized into bridge settlements. */
+    /** Settled to the bridge only for `COMMAND_UNAVAILABLE`, rebuilt from its allowlisted fields. */
     public readonly commandDiagnostic?: CommandFailureDiagnostic,
   ) {
     super(message);
@@ -610,6 +644,8 @@ async function readConfinedFile(
 
 interface WorkspaceRoot {
   identity?: WorkspaceRootIdentity;
+  /** Registered by path alone and held by descriptor for each request. */
+  anchored: boolean;
   root: string;
   writable: boolean;
   /** Writable, an importer is configured, and this host can create the parents an import needs. */
@@ -805,14 +841,43 @@ async function hasMissingParent(root: string, path: string): Promise<boolean> {
 }
 
 /**
- * Runs a write or import on a pathname-only root (`--worker-dir`, `--workspace`
- * or `--environment`) under a descriptor held for just this request when its
- * parent is missing, so the mutation, parent creation included, takes the same
- * anchored path a selected project root does and a swapped symlink cannot
- * redirect it outside the root. A held root or an existing parent runs the
+ * Runs a request on a pathname-only root (`--worker-dir`, `--workspace` or
+ * `--environment`) under a descriptor held for that request, so every file
+ * call resolves from the held root the way it does on a selected project.
+ * The root is captured anew for each request, so it follows a folder the
+ * operator replaces between requests. A root that is not a real directory at
+ * its path, or that changes between its capture and its open, is refused as
+ * `INVALID_PATH`.
+ */
+async function withAnchoredRoot<T>(
+  root: string,
+  action: () => Promise<T>,
+  identity?: WorkspaceRootIdentity,
+): Promise<T> {
+  const held = identity ?? (await anchorableRootIdentity(root));
+  if (held == null) {
+    throw new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
+  }
+  try {
+    return await withWorkspaceRoot(root, held, action);
+  } catch (error) {
+    /**
+     * Raised only while opening the root, before `action` ran: the root could not be
+     * held as captured. The request is refused, not run against whatever stands there.
+     */
+    if (error instanceof WorkspaceRootAccessError) {
+      throw new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
+    }
+    throw error;
+  }
+}
+
+/**
+ * A write or import whose parent is missing on a root that was not held at
+ * registration: parent creation needs the descriptor, so holding is tried
+ * again for just this request. A held root or an existing parent runs the
  * mutation as before; a root that is no longer a real directory at its path
- * runs it unanchored and is refused there, creating nothing. A root that
- * changes between its capture and its open is refused as `INVALID_PATH`.
+ * runs it unanchored and is refused there, creating nothing.
  */
 async function withAnchoredParentCreation<T>(
   root: string,
@@ -822,17 +887,51 @@ async function withAnchoredParentCreation<T>(
   if (holdsWorkspaceRoot() || !(await hasMissingParent(root, path))) return action();
   const identity = await anchorableRootIdentity(root);
   if (identity == null) return action();
+  return withAnchoredRoot(root, action, identity);
+}
+
+function gitMetadataError(): WorkspaceToolError {
+  return new WorkspaceToolError(
+    'Files under .git cannot be changed with file tools; use git commands instead',
+    'INVALID_PATH',
+  );
+}
+
+/** `resolved` is a canonical path inside `root`; `below` are names that follow it. */
+function assertNoGitSegment(root: string, resolved: string, ...below: string[]): void {
+  if ([...relative(root, resolved).split(sep), ...below].some(isDotGitPathSegment)) {
+    throw gitMetadataError();
+  }
+}
+
+/**
+ * Git metadata changes through git commands only, the rule `import_file` has:
+ * a write or edit names no `.git` segment, neither as requested nor where the
+ * path resolves to. Reading stays allowed. This first answer is for a clear
+ * message; the write applies the rule again to the directory it uses.
+ */
+async function assertOutsideGitMetadata(root: string, path: string): Promise<void> {
+  if (path.split('/').some(isDotGitPathSegment)) throw gitMetadataError();
+  let existing: string;
   try {
-    return await withWorkspaceRoot(root, identity, action);
-  } catch (error) {
-    /**
-     * Raised only while opening the root, before `action` ran: the root changed after its
-     * identity was captured. Never retry unanchored against whatever replaced it.
-     */
-    if (error instanceof WorkspaceRootAccessError) {
-      throw new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
+    existing = resolveWorkspacePath(root, path);
+  } catch {
+    /** The operation reports a path it cannot use. */
+    return;
+  }
+  const missing: string[] = [];
+  for (;;) {
+    let resolved: string;
+    try {
+      resolved = await realpath(existing);
+    } catch (error) {
+      if (!isMissingEntry(error) || existing === root) return;
+      missing.unshift(basename(existing));
+      existing = dirname(existing);
+      continue;
     }
-    throw error;
+    assertNoGitSegment(root, resolved, ...missing);
+    return;
   }
 }
 
@@ -853,8 +952,19 @@ function assertWithinWriteLimit(content: Buffer): void {
   }
 }
 
-function classifyWritePathValidationError(error: unknown): WorkspaceToolError {
+/** A refusal that reads the same in every step of a write; `undefined` leaves the failure to that step. */
+function pathRefusal(error: unknown): WorkspaceToolError | undefined {
   if (error instanceof WorkspaceToolError) return error;
+  if (error instanceof WorkspaceGitMetadataError) return gitMetadataError();
+  if (error instanceof WorkspaceRootEscapeError) {
+    return new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
+  }
+  return undefined;
+}
+
+function classifyWritePathValidationError(error: unknown): WorkspaceToolError {
+  const refusal = pathRefusal(error);
+  if (refusal) return refusal;
   const code = (error as NodeJS.ErrnoException).code;
   if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP') {
     return new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
@@ -928,6 +1038,7 @@ async function commitVerifiedEdit(
         'EDIT_CONFLICT',
       );
     }
+    assertNoGitSegment(root, canonicalPath);
     const current = await readBoundedEditFile(handle);
     if (!current.equals(expected.content)) {
       throw new WorkspaceToolError(
@@ -939,7 +1050,8 @@ async function commitVerifiedEdit(
     await rename(temporary, installTarget);
     await confirmInstalledMutation(root, installTarget, staged);
   } catch (error) {
-    if (error instanceof WorkspaceToolError) throw error;
+    const refusal = pathRefusal(error);
+    if (refusal) throw refusal;
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'ENOENT' && code !== 'ENOTDIR' && code !== 'ELOOP') {
       throw new WorkspaceToolError(
@@ -976,6 +1088,7 @@ async function atomicWriteConfinedFile(
     if (!isWithinRoot(root, canonicalParent) || !parentIdentity.isDirectory()) {
       throw new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
     }
+    assertNoGitSegment(root, canonicalParent, basename(candidate));
   } catch (error) {
     if (isMissingEntry(error)) {
       throw await classifyMissingWorkspacePath(root, parent);
@@ -1134,17 +1247,53 @@ async function atomicWriteConfinedFile(
     await confirmInstalledMutation(root, installTarget, staged);
     return { created: existing == null };
   } catch (error) {
-    if (error instanceof WorkspaceToolError) throw error;
+    const refusal = pathRefusal(error);
+    if (refusal) throw refusal;
     throw new WorkspaceToolError(
       'Workspace storage is unavailable',
       'WRITE_UNAVAILABLE',
     );
   } finally {
+    if (temporaryNeedsCleanup) await removeStaged(root, temporary, handle).catch(() => undefined);
     await handle?.close().catch(() => undefined);
-    if (temporaryNeedsCleanup) {
-      await unlink(temporary).catch(() => undefined);
+  }
+}
+
+/**
+ * Removes a staged file that was not put in place, and says whether nothing of it is left in the
+ * workspace. When a folder above it was renamed meanwhile, the file is no longer at the path it
+ * was created at: it is found through its open handle and removed where it is now. A staged file
+ * that cannot be removed there loses its content.
+ */
+async function removeStaged(root: string, temporary: string, handle?: FileHandle): Promise<boolean> {
+  let missing = false;
+  try {
+    await unlink(temporary);
+    return true;
+  } catch (error) {
+    missing = isMissingEntry(error);
+  }
+  if (handle === undefined) return missing;
+  const now = currentPath(handle);
+  // Another name of the file is one a write has put in place, never the staged one.
+  if (now === undefined || basename(now) !== basename(temporary)) return missing;
+  if (now !== temporary && isWithinRoot(root, now)) {
+    try {
+      const [entry, staged] = await Promise.all([lstat(now), handle.stat()]);
+      if (entry.dev === staged.dev && entry.ino === staged.ino) {
+        await unlink(now);
+        return true;
+      }
+    } catch {
+      // Its content is discarded below.
     }
   }
+  try {
+    if ((await handle.stat()).nlink === 1) await handle.truncate(0);
+  } catch {
+    return false;
+  }
+  return !isWithinRoot(root, now);
 }
 
 async function writeWorkspaceFile(
@@ -1359,6 +1508,7 @@ async function installImportedFile(
     if (!isWithinRoot(root, canonicalParent) || !parentIdentity.isDirectory()) {
       throw new WorkspaceToolError('Invalid workspace path', 'INVALID_PATH');
     }
+    assertNoGitSegment(root, canonicalParent, basename(candidate));
   } catch (error) {
     if (isMissingEntry(error)) throw await classifyMissingWorkspacePath(root, parent);
     throw classifyWritePathValidationError(error);
@@ -1471,25 +1621,22 @@ async function installImportedFile(
     await confirmInstalledImport(root, installTarget, stagedIdentity);
     return { created: target.state === 'missing' };
   } catch (error) {
-    if (error instanceof WorkspaceToolError) throw error;
+    const refusal = pathRefusal(error);
+    if (refusal) throw refusal;
     throw new WorkspaceToolError('Workspace storage is unavailable', 'WRITE_UNAVAILABLE');
   } finally {
-    await handle?.close().catch(() => undefined);
-    if (temporaryNeedsCleanup) await removeImportStaging(temporary);
-  }
-}
-
-/** A staging file that cannot be removed is upload bytes left in the workspace: never a clean failure. */
-async function removeImportStaging(temporary: string): Promise<void> {
-  try {
-    await unlink(temporary);
-  } catch (error) {
-    if (isMissingEntry(error)) return;
-    throw new WorkspaceToolError(
-      'Workspace import staging file could not be removed',
-      'WRITE_UNAVAILABLE',
-      true,
-    );
+    try {
+      // A staging file that cannot be removed is left in the workspace: never a clean failure.
+      if (temporaryNeedsCleanup && !(await removeStaged(root, temporary, handle))) {
+        throw new WorkspaceToolError(
+          'Workspace import staging file could not be removed',
+          'WRITE_UNAVAILABLE',
+          true,
+        );
+      }
+    } finally {
+      await handle?.close().catch(() => undefined);
+    }
   }
 }
 
@@ -2375,13 +2522,26 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
     options: LocalWorkspaceToolsOptions,
   ): Promise<LocalWorkspaceTools> {
     const roots = new Map<string, WorkspaceRoot>();
+    const admit = options.admitRoot;
     for (const workspace of options.workspaces) {
       let canonicalRoot: string;
+      let identity = workspace.identity;
       try {
+        if (admit !== undefined) {
+          if (identity == null) throw new Error();
+          const { path, dev, ino } = identity;
+          identity = Object.freeze({ path, dev, ino });
+        }
         canonicalRoot = await realpath(workspace.root);
-        if (workspace.identity && !await matchesWorkspaceRoot(canonicalRoot, workspace.identity)) throw new Error();
-        await withWorkspaceRoot(canonicalRoot, workspace.identity, async () => undefined);
+        if (identity && !(await matchesWorkspaceRoot(canonicalRoot, identity))) throw new Error();
+        await withWorkspaceRoot(canonicalRoot, identity, async () => undefined);
         if (!(await stat(canonicalRoot)).isDirectory()) throw new Error();
+        if (
+          admit !== undefined &&
+          (identity == null ||
+            (await admit(identity)) !== true ||
+            !(await matchesWorkspaceRoot(canonicalRoot, identity)))
+        ) throw new Error();
       } catch {
         throw new WorkspaceToolError(
           'Invalid workspace registration',
@@ -2389,15 +2549,17 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
         );
       }
       const writable = workspace.writable === true;
+      const importable = writable && options.importer != null;
+      const anchorable =
+        (identity == null || importable) &&
+        (await canAnchorWorkspaceRoot(canonicalRoot, identity));
       roots.set(workspace.id, {
-        identity: workspace.identity,
+        identity,
+        anchored: identity == null && anchorable,
         root: canonicalRoot,
         writable,
         /** Imports land in folders that may not exist yet, so only where parents can be created. */
-        imports:
-          writable &&
-          options.importer != null &&
-          (await canAnchorWorkspaceRoot(canonicalRoot, workspace.identity)),
+        imports: importable && anchorable,
       });
     }
     const anyWritable = options.workspaces.some(
@@ -2458,12 +2620,22 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
     return tools;
   }
 
+  /** Workspaces this host cannot hold by descriptor: their requests check paths by name. */
+  get unheldWorkspaces(): string[] {
+    return [...this.roots]
+      .filter(([, root]) => root.identity == null && !root.anchored)
+      .map(([id]) => id);
+  }
+
   async execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
   ): Promise<WorkspaceToolResult> {
     const workspace = this.roots.get(request?.workspaceId);
-    if (!workspace?.identity) return this.executeBound(request, signal);
+    if (!workspace?.identity) {
+      if (!workspace?.anchored) return this.executeBound(request, signal);
+      return withAnchoredRoot(workspace.root, () => this.executeBound(request, signal));
+    }
     try {
       return await withWorkspaceRoot(workspace.root, workspace.identity, () => this.executeBound(request, signal));
     } catch (error) {
@@ -2509,7 +2681,7 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
         );
       }
       return withAnchoredParentCreation(root, request.path, () =>
-        importWorkspaceFile(root, request, importer, signal),
+        guardGitMetadata(() => importWorkspaceFile(root, request, importer, signal)),
       );
     }
 
@@ -2530,14 +2702,15 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
           'EXECUTION_ABORTED',
         );
       }
+      await assertOutsideGitMetadata(root, request.path);
       if (request.operation === 'write_file') {
         return withAnchoredParentCreation(root, request.path, () =>
-          writeWorkspaceFile(root, request, signal),
+          guardGitMetadata(() => writeWorkspaceFile(root, request, signal)),
         );
       }
       return request.operation === 'preview_edit'
         ? previewWorkspaceEdit(root, request, signal)
-        : editWorkspaceFile(root, request, signal);
+        : guardGitMetadata(() => editWorkspaceFile(root, request, signal));
     }
 
     if (request.operation === 'search_text') {
@@ -2550,6 +2723,13 @@ export class LocalWorkspaceTools implements WorkspaceToolExecutor {
       throw new WorkspaceToolError(
         'Command execution requires a sandbox runtime executor',
         'COMMAND_DISABLED',
+      );
+    }
+
+    if (request.operation === 'create_worktree' || request.operation === 'remove_worktree') {
+      throw new WorkspaceToolError(
+        'Worktree lifecycle requires a linked worktree executor',
+        'WRITE_UNAVAILABLE',
       );
     }
 
@@ -2618,6 +2798,13 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
       ...(base.listFileFeatures != null
         ? { listFileFeatures: base.listFileFeatures }
         : {}),
+      ...(options.commandFeatures?.length
+        ? { commandFeatures: [...options.commandFeatures] }
+        : {}),
+      ...(options.commandSecrets ? { commandSecrets: { ...options.commandSecrets } } : {}),
+      ...(options.commandResultFeatures?.length
+        ? { commandResultFeatures: [...options.commandResultFeatures] }
+        : {}),
       ...(options.programmaticLanguages?.length
         ? { programmaticLanguages: [...options.programmaticLanguages] }
         : {}),
@@ -2642,6 +2829,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
   async execute(
     request: WorkspaceToolRequest,
     signal?: AbortSignal,
+    context?: { deadlineAtMs?: number } & WorkspaceCommandContext,
   ): Promise<WorkspaceToolResult> {
     if (!isWorkspaceToolRequest(request)) {
       throw new WorkspaceToolError(
@@ -2650,10 +2838,17 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
       );
     }
     if (request.operation !== 'execute_command') {
-      return this.options.workspaceTools.execute(request, signal);
+      return this.options.workspaceTools.execute(request, signal, context);
     }
     if (request.environmentAction) {
       throw new WorkspaceToolError('Environment action was not resolved by this worker', 'INVALID_REQUEST');
+    }
+    if (request.detached === true && !this.capabilities.commandFeatures?.includes('detached')) {
+      throw new WorkspaceToolError('Detached commands are unavailable in this command sandbox', 'INVALID_REQUEST');
+    }
+    // The worker opens `secrets` and passes the values beside the request.
+    if (request.secrets !== undefined || (context?.secrets?.length && !this.capabilities.commandSecrets)) {
+      throw new WorkspaceToolError('Command secrets are unavailable in this command sandbox', 'SECRETS_UNAVAILABLE');
     }
     if (!this.commandWorkspaces.has(request.workspaceId)) {
       throw new WorkspaceToolError(
@@ -2669,7 +2864,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
     }
     let result: unknown;
     try {
-      result = await this.options.commandSandbox.execute(request, signal);
+      result = await this.options.commandSandbox.execute(request, signal, context);
     } catch (error) {
       if (error instanceof WorkspaceToolError) {
         if (
@@ -2686,7 +2881,7 @@ export class SandboxWorkspaceTools implements WorkspaceToolExecutor {
         true,
       );
     }
-    if (!isWorkspaceToolResult(request, result)) {
+    if (!isMeasuredWorkspaceToolResult(request, result)) {
       throw new WorkspaceToolError(
         'Sandboxed command returned an invalid result',
         'COMMAND_UNAVAILABLE',

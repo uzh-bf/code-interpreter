@@ -13,6 +13,7 @@ import zipfile
 import zlib
 
 INPUT_BYTES = 10 * 1024 * 1024
+PDF_COUNT_INPUT_BYTES = 32 * 1024 * 1024
 TEXT_BYTES = 1024 * 1024
 RESULT_BYTES = 3 * 1024 * 1024
 EXPANDED_BYTES = 32 * 1024 * 1024
@@ -44,7 +45,7 @@ class Text:
 def pdf_segments(data):
     import pypdf
     from pypdf import filters, _page
-    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NullObject, StreamObject
+    from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NullObject, StreamObject
     from pypdf._cmap import charset_encoding
     from pypdf._codecs.core_font_metrics import CORE_FONT_METRICS
     from pypdf._text_extraction._text_extractor import TextExtraction
@@ -106,13 +107,21 @@ def pdf_segments(data):
         return value
 
     def decode(stream):
-        names = stream.get("/Filter", [])
+        declared = stream.get("/Filter", [])
+        names = declared
         if not isinstance(names, list):
             names = [names]
         if len(names) > 1 or any(str(name) not in {
             "/FlateDecode", "/Fl", "/ASCIIHexDecode", "/AHx", "/ASCII85Decode", "/A85"
         } for name in names):
             reject("UNSUPPORTED_ENCODING")
+        # pypdf 7 rejects stream-filter abbreviations. Normalize only the
+        # supported aliases after enforcing the single-filter boundary, while
+        # retaining DecodeParms and the bounded decompressor below.
+        aliases = {"/Fl": "/FlateDecode", "/AHx": "/ASCIIHexDecode", "/A85": "/ASCII85Decode"}
+        if any(str(name) in aliases for name in names):
+            normalized = [NameObject(aliases.get(str(name), str(name))) for name in names]
+            stream[NameObject("/Filter")] = ArrayObject(normalized) if isinstance(declared, list) else normalized[0]
         try:
             return original(stream)
         except Rejected:
@@ -464,10 +473,27 @@ def main():
     if sys.argv[1] == "probe":
         probe()
         return
-    data = open("input", "rb").read(INPUT_BYTES + 1)
-    if not data or len(data) > INPUT_BYTES:
-        raise Rejected("INPUT_LIMIT")
     mode = sys.argv[1]
+    limit = PDF_COUNT_INPUT_BYTES if mode == "pdf-page-count" else INPUT_BYTES
+    with open("input", "rb") as source:
+        data = source.read(limit + 1)
+    if not data or len(data) > limit:
+        raise Rejected("INPUT_LIMIT")
+    if mode == "pdf-page-count":
+        from pypdf import PdfReader
+        if not data.startswith(b"%PDF-"):
+            raise Rejected("INVALID_DOCUMENT")
+        reader = PdfReader(io.BytesIO(data), strict=True)
+        if reader.is_encrypted:
+            raise Rejected("ENCRYPTED_DOCUMENT")
+        pages = len(reader.pages)
+        if pages < 1:
+            raise Rejected("INVALID_DOCUMENT")
+        result = {"version": 1, "operation": "document.pdf-page-count",
+                  "inputSha256": hashlib.sha256(data).hexdigest(), "pages": pages}
+        with open("result", "x", encoding="utf-8") as target:
+            json.dump(result, target, separators=(",", ":"))
+        return
     if mode == "pdf":
         if not data.startswith(b"%PDF-"):
             raise Rejected("INVALID_DOCUMENT")

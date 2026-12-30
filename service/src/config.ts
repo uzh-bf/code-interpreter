@@ -45,8 +45,13 @@ const languageAliases: Record<string, Languages> = {
   sh: Languages.bash,
 };
 
-export function resolveLanguage(lang: string): Languages | undefined {
-  return languageAliases[lang.toLowerCase()];
+/** `undefined` for anything that is not a known language name, whatever its type. */
+export function resolveLanguage(lang: unknown): Languages | undefined {
+  if (typeof lang !== 'string') return undefined;
+  const alias = lang.toLowerCase();
+  return Object.prototype.hasOwnProperty.call(languageAliases, alias)
+    ? languageAliases[alias]
+    : undefined;
 }
 
 const defaultJobTimeoutMs = Number(process.env.JOB_TIMEOUT) || 300000;
@@ -255,6 +260,12 @@ function configuredNumber(raw: string | undefined, fallback: number): number {
   return raw == null || raw.trim() === '' ? fallback : Number(raw);
 }
 
+/** A count or size limit from the environment. 0 turns the limit off. */
+export function configuredLimit(raw: string | undefined, fallback: number): number {
+  const value = configuredNumber(raw, fallback);
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallback;
+}
+
 function configuredChoice<T extends string>(
   raw: string | undefined,
   name: string,
@@ -312,6 +323,8 @@ export const env = {
   SANDBOX_ENDPOINT: process.env.SANDBOX_ENDPOINT ?? 'http://localhost:2000/api/v2',
   EGRESS_GATEWAY_URL: process.env.EGRESS_GATEWAY_URL ?? '',
   FILE_SERVER_URL: process.env.FILE_SERVER_URL ?? 'http://localhost:3000',
+  /** Verify at startup that `FILE_SERVER_URL` shares this API's Redis (see `store-pairing.ts`). */
+  FILE_SERVER_STORE_CHECK: process.env.CODEAPI_FILE_SERVER_STORE_CHECK !== 'false',
   TOOL_CALL_SERVER_URL: process.env.TOOL_CALL_SERVER_URL ?? 'http://localhost:3033',
   EGRESS_GATEWAY_PORT: Number(process.env.EGRESS_GATEWAY_PORT) || 3190,
   EGRESS_GATEWAY_FILE_SERVER_URL: process.env.EGRESS_GATEWAY_FILE_SERVER_URL ?? process.env.FILE_SERVER_URL ?? 'http://localhost:3000',
@@ -345,6 +358,12 @@ export const env = {
   // Execution Rate Limits
   EXEC_LIMIT_WINDOW: Number(process.env.RATE_LIMIT_WINDOW) || 30 * 1000, // 30 seconds
   EXEC_MAX_REQUESTS: Number(process.env.MAX_REQUESTS) || 20, // execution requests per window
+  /** Runs one user may have waiting or running at once on the shared sandboxes. */
+  EXEC_MAX_ACTIVE_PER_USER: configuredLimit(process.env.CODEAPI_EXEC_MAX_ACTIVE_PER_USER, 100),
+  /** Largest `code` of one run, in bytes. A 10 MiB file written through a script is about 18 MiB. */
+  EXEC_MAX_CODE_BYTES: configuredLimit(process.env.CODEAPI_EXEC_MAX_CODE_BYTES, 24 * 1024 * 1024),
+  /** Files one upload request may carry. */
+  UPLOAD_MAX_FILES: configuredLimit(process.env.CODEAPI_UPLOAD_MAX_FILES, 200),
   // Upload Rate Limits
   UPLOAD_LIMIT_WINDOW: Number(process.env.UPLOAD_LIMIT_WINDOW) || 5 * 60 * 1000, // 5 minutes
   UPLOAD_MAX_REQUESTS: Number(process.env.UPLOAD_MAX_REQUESTS) || 30, // 30 uploads per 5 minutes
@@ -427,6 +446,24 @@ export const env = {
    */
   BRIDGE_LANE_GIT: process.env.CODEAPI_BRIDGE_LANE_GIT === 'true',
   /**
+   * Offer `detached` commands to workers: an `execute_command` marked `detached` holds a
+   * worker slot but not its worktree. On by default wherever more than one workspace lease
+   * slot is allowed; set to `false` to keep every command serialized with its worktree.
+   */
+  BRIDGE_DETACHED_COMMANDS: process.env.CODEAPI_BRIDGE_DETACHED_COMMANDS !== 'false',
+  /**
+   * Offer to forward sealed `secrets` on `execute_command` requests. This service stores and passes
+   * on the sealed form only; a worker opens it. On by default; set to `false` to opt out.
+   */
+  BRIDGE_COMMAND_SECRETS: process.env.CODEAPI_BRIDGE_COMMAND_SECRETS !== 'false',
+  /**
+   * Offer `resources` to workers and accept it on command results: how long a command ran and,
+   * on Linux, its CPU time, peak memory and whether the kernel killed it for memory. On by
+   * default; set to `false` so that workers stop sending it. It is logged, and returned only to
+   * a caller that lists `resources` in `X-LibreChat-Workspace-Result-Features`.
+   */
+  BRIDGE_COMMAND_RESOURCES: process.env.CODEAPI_BRIDGE_COMMAND_RESOURCES !== 'false',
+  /**
    * Largest stored object relayed into a worker by `import_file`. The operation
    * is offered only when EGRESS_GATEWAY_URL can mint its one-object grant.
    */
@@ -434,6 +471,12 @@ export const env = {
     process.env.CODEAPI_BRIDGE_IMPORT_FILE_MAX_BYTES,
     BRIDGE_WORKSPACE_IMPORT_FILE_DEFAULT_MAX_BYTES,
   ),
+  /**
+   * Largest answer of one run that a worker may hand in, in bytes as it is
+   * stored. A file read or command output stops at 1 MiB, about 6 MiB when
+   * every byte is written as a JSON escape. A larger answer fails the run.
+   */
+  BRIDGE_RESULT_MAX_BYTES: configuredLimit(process.env.CODEAPI_BRIDGE_RESULT_MAX_BYTES, 16 * 1024 * 1024),
   /** Outbound worker selected by the remote-bridge backend. */
   BRIDGE_WORKER_ID: process.env.CODEAPI_BRIDGE_WORKER_ID ?? '',
   /** Static compatibility auth or short-lived proof-of-possession credentials. */
