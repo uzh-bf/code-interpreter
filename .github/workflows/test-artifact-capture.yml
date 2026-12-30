@@ -1,0 +1,44 @@
+name: Test pilot artifact capture
+on:
+  pull_request:
+    paths:
+      - 'docker/artifact-capture/**'
+      - 'docker/build-rootfs-image.sh'
+      - '.github/workflows/test-artifact-capture.yml'
+permissions:
+  contents: read
+jobs:
+  offline-capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - name: Build the pilot image locally
+        run: docker build -f docker/artifact-capture/Dockerfile -t artifact-capture:test .
+      - name: Check bundle validation
+        run: python3 -m unittest discover -s docker/artifact-capture
+      # Keep the pilot independently testable before the release lands on main.
+      - name: Get the artifact builder from Code Interpreter v1.29.18
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          repository: LibreChat-AI/code-interpreter
+          ref: 34c359ef3083c2a05cab5fc00b927bc419923ce3
+          persist-credentials: false
+          sparse-checkout: docker/artifact-runtime
+          path: builder-source
+      - name: Install the locked builder dependencies
+        run: |
+          docker build -t artifact-builder:test -f - builder-source/docker/artifact-runtime <<'EOF'
+          FROM oven/bun:1.4.4-debian@sha256:93d5032fe06d163427822dc1598f420363759bb18155c9cc90eb1be05a64a19e
+          WORKDIR /builder
+          COPY . .
+          RUN bun ci --ignore-scripts
+          EOF
+      - name: Verify HTML and React screenshots inside offline KVM guests
+        env:
+          ARTIFACT_BUILDER_IMAGE: artifact-builder:test
+        run: |
+          test -c /dev/kvm
+          docker/artifact-capture/test.sh artifact-capture:test
