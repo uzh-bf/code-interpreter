@@ -75,3 +75,11 @@ The pilot now has separate input modes, a guest-only renderer and a pinned
 builder fixture. The CI workflow checks real assets, missing resources,
 a script exception and a script that never mounts the root. Hosted acceptance
 and independent review apply to the complete candidate.
+
+### Hosted service CI
+
+The fork now runs the Linux suite and the isolated capture check by default.
+This supersedes the automatic macOS check above. Keep its macOS 15 runner
+and the optional Lambda jobs available through the full upstream option on
+manual CI runs. Verify the selection on the draft and in a merge preview
+with the upgrade. Revert the workflow edit on the branch if needed.
